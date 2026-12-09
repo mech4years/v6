@@ -4,9 +4,17 @@ import { ProceduralTextureSet } from './textures';
 import { FullBodyArmourRefs, getArmourCrackTextures } from './armourSystem';
 import { ArmourPieceId, CharacterId, EnemyType, WeaponId } from './types';
 
+import {
+  buildHumanNpcModel,
+  buildPatientZeroFirstPersonRig,
+  buildPatientZeroThirdPersonModel,
+  type PatientZeroArmsMeta,
+} from './patientZeroModels';
+
 export interface FirstPersonRigRefs {
   root: THREE.Group;
   weaponPivot: THREE.Group;
+  weaponGroup: THREE.Group;
   leftArm: THREE.Group;
   rightArm: THREE.Group;
   magazine: THREE.Mesh;
@@ -14,8 +22,14 @@ export interface FirstPersonRigRefs {
   muzzleLight: THREE.PointLight;
   flashlightMountPos: THREE.Vector3;
   flashlightLensMat: THREE.MeshStandardMaterial;
+  syringeGroup: THREE.Group;
+  syringePlunger: THREE.Mesh;
+  syringeGlowMat: THREE.MeshStandardMaterial;
   wearMat?: THREE.MeshStandardMaterial;
   accentMat?: THREE.MeshStandardMaterial;
+  baseAccentHex: number;
+  baseAccentIntensity: number;
+  pzMeta?: PatientZeroArmsMeta;
 }
 
 export interface FullBodyCharacterRig {
@@ -29,6 +43,7 @@ export interface FullBodyCharacterRig {
   armorMat: THREE.MeshStandardMaterial;
   trimMat: THREE.MeshStandardMaterial;
   visorMat: THREE.MeshStandardMaterial;
+  baseVisorHex: number;
   stealthMaterials: THREE.MeshStandardMaterial[];
   armourRig?: FullBodyArmourRefs;
 }
@@ -668,6 +683,9 @@ export function buildFirstPersonRig(
   weaponId: WeaponId,
   textures: ProceduralTextureSet
 ): FirstPersonRigRefs {
+  if (charId === 'patient_zero') {
+    return buildPatientZeroFirstPersonRig(textures);
+  }
   const charDef = CHARACTERS[charId];
   const root = new THREE.Group();
   const weaponPivot = new THREE.Group();
@@ -878,6 +896,46 @@ export function buildFirstPersonRig(
   const muzzleLight = new THREE.PointLight(flashColor, 0, 10, 2);
   muzzleLight.position.copy(muzzleFlash.position);
 
+  // Composite 4-Part Procedural Bio-Med Auto-Injector tucked on leftArm (revealed during heal sequence)
+  const syringeGroup = new THREE.Group();
+  const syringeMetalMat = new THREE.MeshStandardMaterial({
+    color: 0xcbd5e1,
+    metalness: 0.85,
+    roughness: 0.22,
+  });
+  const syringeGlowMat = new THREE.MeshStandardMaterial({
+    color: 0x34d399,
+    emissive: 0x10b981,
+    emissiveIntensity: 2.2,
+    roughness: 0.2,
+    metalness: 0.15,
+  });
+  const syringeBarrel = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.015, 0.015, 0.125, 10),
+    syringeMetalMat
+  );
+  const syringeSerum = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.012, 0.012, 0.072, 10),
+    syringeGlowMat
+  );
+  syringeSerum.position.set(0, 0.008, 0);
+  const syringePlunger = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.01, 0.01, 0.048, 8),
+    syringeMetalMat
+  );
+  syringePlunger.position.set(0, 0.072, 0);
+  const syringeTip = new THREE.Mesh(
+    new THREE.ConeGeometry(0.0045, 0.038, 8),
+    syringeMetalMat
+  );
+  syringeTip.rotation.x = Math.PI;
+  syringeTip.position.set(0, -0.08, 0);
+  syringeGroup.add(syringeBarrel, syringeSerum, syringePlunger, syringeTip);
+  syringeGroup.position.set(-0.04, -0.03, -0.27);
+  syringeGroup.rotation.set(0.38, 0.15, -0.45);
+  syringeGroup.visible = false;
+  leftArm.add(syringeGroup);
+
   weaponPivot.add(leftArm, rightArm, weaponGroup, muzzleFlash, muzzleLight);
   weaponPivot.position.set(0.2, -0.22, -0.28);
 
@@ -886,6 +944,7 @@ export function buildFirstPersonRig(
   return {
     root,
     weaponPivot,
+    weaponGroup,
     leftArm,
     rightArm,
     magazine,
@@ -893,8 +952,13 @@ export function buildFirstPersonRig(
     muzzleLight,
     flashlightMountPos,
     flashlightLensMat,
+    syringeGroup,
+    syringePlunger,
+    syringeGlowMat,
     wearMat,
     accentMat,
+    baseAccentHex: accentMat.emissive.getHex(),
+    baseAccentIntensity: accentMat.emissiveIntensity,
   };
 }
 
@@ -902,6 +966,9 @@ export function buildFullBodyCharacter(
   charId: CharacterId,
   textures: ProceduralTextureSet
 ): THREE.Group {
+  if (charId === 'patient_zero') {
+    return buildPatientZeroThirdPersonModel(textures, 'CARRIER');
+  }
   const def = CHARACTERS[charId];
   const group = new THREE.Group();
 
@@ -1534,6 +1601,7 @@ export function buildFullBodyCharacter(
     armorMat,
     trimMat,
     visorMat,
+    baseVisorHex: new THREE.Color(def.visorColor).getHex(),
     stealthMaterials,
     armourRig,
   };
@@ -1553,6 +1621,15 @@ export function buildEnemyModel(
   type: EnemyType,
   textures: ProceduralTextureSet
 ): EnemyModelRefs {
+  if (
+    type === 'human_civilian' ||
+    type === 'human_scientist' ||
+    type === 'human_guard' ||
+    type === 'human_heavy' ||
+    type === 'human_commander'
+  ) {
+    return buildHumanNpcModel(type, textures);
+  }
   if (type === 'the_former') {
     return buildFormerAndCorpseModel('reaper', 'assault_rifle', 'pistol', 0.55, textures);
   }

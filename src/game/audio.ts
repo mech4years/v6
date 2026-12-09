@@ -23,6 +23,7 @@ export class HorrorAudioEngine {
   private bossPulseTimer: number | null = null;
   private noiseBuffer: AudioBuffer | null = null;
   private lastProximityAlertAt = -10;
+  private briefingBedStop: (() => void) | null = null;
 
   private masterVol = 0.75;
   private sfxVol = 0.85;
@@ -1130,6 +1131,65 @@ export class HorrorAudioEngine {
     });
   }
 
+  public playZombieInfectionStinger(): void {
+    this.unlock();
+    if (!this.ctx || !this.sfxGain || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+
+    // Bio-tendon sub-impact thud
+    const sub = this.ctx.createOscillator();
+    const sg = this.ctx.createGain();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(96, now);
+    sub.frequency.exponentialRampToValueAtTime(30, now + 0.36);
+    sg.gain.setValueAtTime(0.32, now);
+    sg.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
+    sub.connect(sg);
+    sg.connect(this.sfxGain);
+    sub.start(now);
+    sub.stop(now + 0.4);
+
+    // Visceral mutation chord + spore hiss
+    [220, 277.18, 415.3].forEach((freq, idx) => {
+      if (!this.ctx || !this.sfxGain) return;
+      const o = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      const bp = this.ctx.createBiquadFilter();
+      o.type = 'sawtooth';
+      o.frequency.setValueAtTime(freq, now + idx * 0.03);
+      o.frequency.exponentialRampToValueAtTime(freq * 0.78, now + 0.55);
+      bp.type = 'bandpass';
+      bp.frequency.value = 680 + idx * 240;
+      bp.Q.value = 2.4;
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.08, now + 0.05);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.58);
+      o.connect(bp);
+      bp.connect(g);
+      g.connect(this.sfxGain);
+      o.start(now + idx * 0.03);
+      o.stop(now + 0.6);
+    });
+
+    if (this.noiseBuffer) {
+      const n = this.ctx.createBufferSource();
+      n.buffer = this.noiseBuffer;
+      const nf = this.ctx.createBiquadFilter();
+      nf.type = 'bandpass';
+      nf.frequency.setValueAtTime(1400, now);
+      nf.frequency.exponentialRampToValueAtTime(380, now + 0.42);
+      nf.Q.value = 1.6;
+      const ng = this.ctx.createGain();
+      ng.gain.setValueAtTime(0.14, now);
+      ng.gain.exponentialRampToValueAtTime(0.001, now + 0.44);
+      n.connect(nf);
+      nf.connect(ng);
+      ng.connect(this.sfxGain);
+      n.start(now);
+      n.stop(now + 0.45);
+    }
+  }
+
   public playHeliosSignalPulse(): void {
     if (!this.ctx || !this.sfxGain || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
@@ -1597,6 +1657,12 @@ export class HorrorAudioEngine {
   ): void {
     if (!this.ctx || !this.sfxGain || this.ctx.state !== 'running') return;
     if (distance > 62) return;
+    if (enemyType.startsWith('human_')) {
+      if (category === 'warning' || category === 'attack') {
+        this.playRadioSquelch(false);
+      }
+      return;
+    }
 
     const now = this.ctx.currentTime;
     const wallAtten = Math.pow(0.72, occludedWalls);
@@ -1725,7 +1791,7 @@ export class HorrorAudioEngine {
     verticalDelta = 0
   ): void {
     if (!this.ctx || !this.sfxGain || !this.noiseBuffer || this.ctx.state !== 'running') return;
-    if (distance > 34) return;
+    if (distance > 34 || enemyType.startsWith('human_')) return;
 
     const now = this.ctx.currentTime;
     const wallAtten = Math.pow(0.7, occludedWalls);
@@ -3324,7 +3390,134 @@ export class HorrorAudioEngine {
     this.routeSpatial(out, pan, occludedWalls, distance, false, verticalDelta);
   }
 
+  public playMissionBriefingIntro(isPatientZero: boolean, isBoss = false): void {
+    this.unlock();
+    this.stopMissionBriefingBed();
+    if (!this.ctx || !this.sfxGain) return;
+
+    const now = this.ctx.currentTime;
+    // Opening transmission cue (radio squelch or bio-synaptic hive resonance)
+    if (isPatientZero) {
+      const sub = this.ctx.createOscillator();
+      const sg = this.ctx.createGain();
+      sub.type = 'sawtooth';
+      sub.frequency.setValueAtTime(64, now);
+      sub.frequency.exponentialRampToValueAtTime(42, now + 0.85);
+      const lp = this.ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 190;
+      sg.gain.setValueAtTime(0.001, now);
+      sg.gain.linearRampToValueAtTime(0.18, now + 0.14);
+      sg.gain.exponentialRampToValueAtTime(0.001, now + 0.95);
+      sub.connect(lp);
+      lp.connect(sg);
+      sg.connect(this.sfxGain);
+      sub.start(now);
+      sub.stop(now + 1.0);
+    } else {
+      this.playRadioSquelch(false);
+    }
+
+    // Subtle atmospheric transmission bed (low sub-pad + filtered radio ether)
+    const bedGain = this.ctx.createGain();
+    bedGain.gain.setValueAtTime(0.001, now);
+    bedGain.gain.linearRampToValueAtTime(isBoss ? 0.095 : 0.075, now + 0.45);
+    bedGain.connect(this.sfxGain);
+
+    const padOsc = this.ctx.createOscillator();
+    padOsc.type = isPatientZero ? 'triangle' : 'sine';
+    padOsc.frequency.setValueAtTime(isPatientZero ? 55.0 : isBoss ? 65.41 : 73.42, now);
+
+    const shimmerOsc = this.ctx.createOscillator();
+    shimmerOsc.type = 'sine';
+    shimmerOsc.frequency.setValueAtTime(isPatientZero ? 82.41 : isBoss ? 98.0 : 110.0, now);
+
+    const padFilter = this.ctx.createBiquadFilter();
+    padFilter.type = 'lowpass';
+    padFilter.frequency.value = isPatientZero ? 240 : 320;
+
+    padOsc.connect(padFilter);
+    shimmerOsc.connect(padFilter);
+    padFilter.connect(bedGain);
+    padOsc.start(now);
+    shimmerOsc.start(now);
+
+    let noiseSrc: AudioBufferSourceNode | null = null;
+    if (this.noiseBuffer) {
+      noiseSrc = this.ctx.createBufferSource();
+      noiseSrc.buffer = this.noiseBuffer;
+      noiseSrc.loop = true;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = isPatientZero ? 680 : 1950;
+      bp.Q.value = isPatientZero ? 1.4 : 2.6;
+      const ng = this.ctx.createGain();
+      ng.gain.value = isPatientZero ? 0.08 : 0.14;
+      noiseSrc.connect(bp);
+      bp.connect(ng);
+      ng.connect(bedGain);
+      noiseSrc.start(now);
+    }
+
+    let stopped = false;
+    const stopAll = () => {
+      if (stopped) return;
+      stopped = true;
+      try {
+        if (this.ctx) {
+          const t = this.ctx.currentTime;
+          bedGain.gain.cancelScheduledValues(t);
+          bedGain.gain.setValueAtTime(Math.max(0.001, bedGain.gain.value), t);
+          bedGain.gain.exponentialRampToValueAtTime(0.0008, t + 0.35);
+          padOsc.stop(t + 0.38);
+          shimmerOsc.stop(t + 0.38);
+          noiseSrc?.stop(t + 0.38);
+        } else {
+          padOsc.stop();
+          shimmerOsc.stop();
+          noiseSrc?.stop();
+        }
+      } catch {
+        // ignore already stopped audio nodes
+      }
+      if (this.briefingBedStop === stopAll) {
+        this.briefingBedStop = null;
+      }
+    };
+
+    this.briefingBedStop = stopAll;
+  }
+
+  public stopMissionBriefingBed(): void {
+    if (this.briefingBedStop) {
+      this.briefingBedStop();
+      this.briefingBedStop = null;
+    }
+  }
+
+  public playMissionBriefingOutro(isPatientZero: boolean): void {
+    this.stopMissionBriefingBed();
+    if (!this.ctx || !this.sfxGain || this.ctx.state !== 'running') return;
+    if (isPatientZero) {
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(86, now);
+      osc.frequency.exponentialRampToValueAtTime(34, now + 0.45);
+      g.gain.setValueAtTime(0.14, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.48);
+      osc.connect(g);
+      g.connect(this.sfxGain);
+      osc.start(now);
+      osc.stop(now + 0.5);
+    } else {
+      this.playRadioSquelch(true);
+    }
+  }
+
   public dispose(): void {
+    this.stopMissionBriefingBed();
     if (this.bossPulseTimer !== null) {
       window.clearInterval(this.bossPulseTimer);
     }

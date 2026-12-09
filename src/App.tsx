@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronRight,
   Crosshair,
+  Dna,
   Eye,
   Film,
   HelpCircle,
@@ -22,6 +23,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { MultiplayerLobbyModal } from './components/MultiplayerLobbyModal';
+import { BiomassMutationModal } from './components/BiomassMutationModal';
 import { CharacterShowcase3D } from './components/CharacterShowcase3D';
 import { EducationalReaderModal } from './components/EducationalReaderModal';
 import { EndingModal } from './components/EndingModal';
@@ -30,6 +32,7 @@ import { DatapadTab, InventoryDrawer } from './components/InventoryDrawer';
 import { MenuBackground3D } from './components/MenuBackground3D';
 import { OpeningCutscene } from './components/OpeningCutscene';
 import { OperativeIntroCutscene } from './components/OperativeIntroCutscene';
+import { BodyInfectedCutscene } from './components/BodyInfectedCutscene';
 import { LevelCutsceneViewer } from './components/LevelCutsceneViewer';
 import { CinematicArchiveModal } from './components/CinematicArchiveModal';
 import { PuzzleModal } from './components/PuzzleModal';
@@ -38,6 +41,7 @@ import { SettingsModal } from './components/SettingsModal';
 import { TutorialHub } from './components/TutorialHub';
 import { WorkbenchModal } from './components/WorkbenchModal';
 import { AdminSpawnModal } from './components/AdminSpawnModal';
+import { MissionBriefingNarration } from './components/MissionBriefingNarration';
 import { HorrorAudioEngine } from './game/audio';
 import {
   CHARACTER_LIST,
@@ -48,11 +52,17 @@ import {
   STORY_CHARACTERS,
   WEAPONS,
   WORLD_REGIONS,
+  getMissionById,
   loadCampaignState,
   normalizeCharacterId,
   resetCampaignState,
   saveCampaignState,
 } from './game/data';
+import {
+  PATIENT_ZERO_MISSIONS,
+  getPatientZeroChapterNumber,
+  isPatientZeroMissionId,
+} from './game/patientZeroData';
 import { FirstPersonGameEngine, SAVE_STORAGE_KEY } from './game/engine';
 import {
   CampaignState,
@@ -130,6 +140,7 @@ export default function App() {
   const [tutorialOpen, setTutorialOpen] = useState(false);
   const [multiplayerModalOpen, setMultiplayerModalOpen] = useState(false);
   const [menuWorkbenchOpen, setMenuWorkbenchOpen] = useState(false);
+  const [biomassModalOpen, setBiomassModalOpen] = useState(false);
   const [inventoryOpen, setInventoryOpen] = useState(false);
   const [inventoryTab, setInventoryTab] = useState<DatapadTab>('inventory');
   const [faceCamOpen, setFaceCamOpen] = useState(false);
@@ -148,11 +159,17 @@ export default function App() {
   const [activeEducationId, setActiveEducationId] = useState<string | null>(null);
   const [databaseOpen, setDatabaseOpen] = useState(false);
   const [adminSpawnModalOpen, setAdminSpawnModalOpen] = useState(false);
+  const [missionBriefingSession, setMissionBriefingSession] = useState<{
+    missionId: string;
+    charId: CharacterId;
+    nonce: number;
+  } | null>(null);
 
   const gameMountRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<FirstPersonGameEngine | null>(null);
   const audioRef = useRef<HorrorAudioEngine | null>(null);
   const pendingRestoreRef = useRef<CheckpointSave | null>(null);
+  const pendingBriefingOnPlayRef = useRef<{ missionId: string; charId: CharacterId } | null>(null);
   const introModeRef = useRef<'none' | 'cutscene_end' | 'cutscene_skip'>('none');
   const pendingMissionRef = useRef<{ missionId: string; charId: CharacterId } | null>(null);
   const pendingOpIntroRef = useRef<
@@ -167,6 +184,7 @@ export default function App() {
     | null
   >(null);
   const confirmTimerRef = useRef<number | null>(null);
+  const bodyInfectedReturnRef = useRef<'dead' | 'archive'>('dead');
   const isCoopSessionRef = useRef(isCoopSession);
   isCoopSessionRef.current = isCoopSession;
   const coopSessionInfoRef = useRef<{ sessionId: string; role: 'host' | 'client' }>({
@@ -243,11 +261,22 @@ export default function App() {
       engineRef.current = null;
     }
     audioRef.current?.setBossMusic(false);
+    audioRef.current?.stopMissionBriefingBed();
+    setMissionBriefingSession(null);
     setHud(null);
     setInventoryOpen(false);
     setFaceCamOpen(false);
     setActiveEducationId(null);
     setDatabaseOpen(false);
+  }, []);
+
+  const finishBodyInfected = useCallback(() => {
+    if (bodyInfectedReturnRef.current === 'archive') {
+      setScreen('menu');
+      setCinemaArchiveOpen(true);
+    } else {
+      setScreen('dead');
+    }
   }, []);
 
   const continueLaunchAfterOpIntro = useCallback(
@@ -258,9 +287,11 @@ export default function App() {
     ) => {
       // Trigger dynamic level introduction cutscene if starting fresh and setting is on
       if (introMode === 'none' && settings.cinematicIntros !== false) {
-        const curDef = MISSIONS.find((m) => m.id === missionId);
+        const curDef = getMissionById(missionId);
         const mNum = curDef?.number ?? 1;
-        const introTarget: CutsceneTargetId = `level_${String(mNum).padStart(2, '0')}_intro` as CutsceneTargetId;
+        const introTarget: CutsceneTargetId = isPatientZeroMissionId(missionId)
+          ? (`pz_${String(mNum).padStart(2, '0')}_intro` as CutsceneTargetId)
+          : (`level_${String(mNum).padStart(2, '0')}_intro` as CutsceneTargetId);
 
         const currentCamp = loadCampaignState();
         const existing = currentCamp.cinematicsViewedIds || ['cutscene_intro'];
@@ -290,7 +321,9 @@ export default function App() {
       introMode: 'none' | 'cutscene_end' | 'cutscene_skip' = 'none',
       coopMode?: boolean
     ) => {
-      const charId = normalizeCharacterId(charIdRaw);
+      const charId = isPatientZeroMissionId(missionId)
+        ? 'patient_zero'
+        : normalizeCharacterId(charIdRaw);
       audioRef.current?.unlock();
       audioRef.current?.playClick(true);
       stopGameEngine();
@@ -301,12 +334,16 @@ export default function App() {
       setActiveMissionId(missionId);
       selectCharacter(charId, false);
       pendingRestoreRef.current = restore;
+      pendingBriefingOnPlayRef.current = restore ? null : { missionId, charId };
       introModeRef.current = introMode;
       setFinaleInfo(null);
       setMenuWorkbenchOpen(false);
+      setBiomassModalOpen(false);
 
-      // Play personalized operative intro cinematic on first fresh campaign launch with this operative
+      // Play personalized operative intro cinematic on first fresh Vanguard launch with this operative
       if (
+        !isPatientZeroMissionId(missionId) &&
+        charId !== 'patient_zero' &&
         !restore &&
         settings.cinematicIntros !== false &&
         !viewedOperativeIntros.includes(charId)
@@ -334,6 +371,29 @@ export default function App() {
       continueLaunchAfterOpIntro,
     ]
   );
+
+  const startPatientZeroCampaign = useCallback(() => {
+    audioRef.current?.unlock();
+    audioRef.current?.playClick(true);
+    stopGameEngine();
+    setIsCoopSession(false);
+    isCoopSessionRef.current = false;
+    selectCharacter('patient_zero', false);
+    setActiveMissionId('pz_01');
+    pendingRestoreRef.current = null;
+    setFinaleInfo(null);
+    const curCamp = loadCampaignState();
+    curCamp.activeCampaignMode = 'patient_zero';
+    const existing = curCamp.cinematicsViewedIds || ['cutscene_intro'];
+    if (!existing.includes('pz_prologue')) {
+      curCamp.cinematicsViewedIds = Array.from(new Set([...existing, 'pz_prologue']));
+    }
+    saveCampaignState(curCamp);
+    setCampaign(curCamp);
+    setActiveCutsceneTarget('pz_prologue');
+    setIsArchiveReplay(false);
+    setScreen('level_cutscene');
+  }, [stopGameEngine, selectCharacter]);
 
   const replayOperativeIntro = useCallback(
     (charIdRaw: CharacterId) => {
@@ -370,6 +430,7 @@ export default function App() {
     stopGameEngine();
     setActiveMissionId('mission_01');
     pendingRestoreRef.current = null;
+    pendingBriefingOnPlayRef.current = { missionId: 'mission_01', charId: selectedCharacter };
     introModeRef.current = 'cutscene_end';
     setFinaleInfo(null);
     if (
@@ -394,6 +455,7 @@ export default function App() {
     stopGameEngine();
     setActiveMissionId('mission_01');
     pendingRestoreRef.current = null;
+    pendingBriefingOnPlayRef.current = { missionId: 'mission_01', charId: selectedCharacter };
     introModeRef.current = 'cutscene_skip';
     setFinaleInfo(null);
     if (
@@ -417,7 +479,6 @@ export default function App() {
     const isGameplay =
       screen === 'playing' ||
       screen === 'paused' ||
-      screen === 'dead' ||
       screen === 'mission_complete';
 
     if (!isGameplay) {
@@ -425,6 +486,20 @@ export default function App() {
       setSavedCheckpoint(loadCheckpointSave());
       setCampaign(loadCampaignState());
       return;
+    }
+
+    if (screen !== 'playing' && missionBriefingSession) {
+      setMissionBriefingSession(null);
+    }
+
+    if (screen === 'playing' && pendingBriefingOnPlayRef.current) {
+      const pending = pendingBriefingOnPlayRef.current;
+      pendingBriefingOnPlayRef.current = null;
+      setMissionBriefingSession({
+        missionId: pending.missionId,
+        charId: pending.charId,
+        nonce: Date.now(),
+      });
     }
 
     if (engineRef.current || !gameMountRef.current || !audioRef.current) return;
@@ -451,14 +526,29 @@ export default function App() {
         },
         onOpenAdminMenu: () => setAdminSpawnModalOpen(true),
         onPauseRequested: () => setScreen('paused'),
-        onPlayerDied: () => setScreen('dead'),
+        onPlayerDied: () => {
+          const nextCamp = loadCampaignState();
+          const existingViewed = nextCamp.cinematicsViewedIds || ['cutscene_intro'];
+          if (!existingViewed.includes('body_infected')) {
+            nextCamp.cinematicsViewedIds = Array.from(
+              new Set([...existingViewed, 'body_infected'])
+            );
+            saveCampaignState(nextCamp);
+          }
+          setCampaign(nextCamp);
+          bodyInfectedReturnRef.current = 'dead';
+          setScreen('body_infected');
+        },
         onMissionComplete: (title, summary, stats, endingChoice) => {
           const nextCamp = loadCampaignState();
           setCampaign(nextCamp);
           setFinaleInfo({ title, summary, stats });
 
           let cutsceneTarget: CutsceneTargetId = 'level_01_outro';
-          if (activeMissionId === 'mission_12') {
+          if (isPatientZeroMissionId(activeMissionId)) {
+            const mNum = getPatientZeroChapterNumber(activeMissionId);
+            cutsceneTarget = `pz_${String(mNum).padStart(2, '0')}_outro` as CutsceneTargetId;
+          } else if (activeMissionId === 'mission_12') {
             if (
               endingChoice === 'secret' ||
               (nextCamp.secretEndingUnlocked && endingChoice !== 'regular')
@@ -570,14 +660,20 @@ export default function App() {
   const activeChar = CHARACTERS[normalizeCharacterId(selectedCharacter)];
   const primaryOperatives = CHARACTER_LIST.filter((c) => c.isPrimaryRoster);
   const reserveOperatives = CHARACTER_LIST.filter((c) => !c.isPrimaryRoster);
+  const isPzMode = (campaign.activeCampaignMode ?? 'vanguard') === 'patient_zero';
   const mainChapters = MISSIONS.filter((m) => !m.isBonusArena);
   const completedMainCount = mainChapters.filter((m) =>
     campaign.completedMissionIds.includes(m.id)
   ).length;
-  const currentMissionDef = MISSIONS.find((m) => m.id === activeMissionId);
+  const completedPzCount = PATIENT_ZERO_MISSIONS.filter((m) =>
+    (campaign.pzCompletedMissionIds ?? []).includes(m.id)
+  ).length;
+  const currentMissionDef = getMissionById(activeMissionId);
   const nextMissionDef =
     currentMissionDef && !currentMissionDef.isBonusArena && currentMissionDef.number < 12
-      ? MISSIONS.find((m) => m.number === currentMissionDef.number + 1 && !m.isBonusArena)
+      ? isPatientZeroMissionId(activeMissionId)
+        ? PATIENT_ZERO_MISSIONS.find((m) => m.number === currentMissionDef.number + 1)
+        : MISSIONS.find((m) => m.number === currentMissionDef.number + 1 && !m.isBonusArena)
       : undefined;
 
   const finishOperativeIntro = () => {
@@ -615,16 +711,39 @@ export default function App() {
         />
       )}
 
+      {/* Body Infected 3D Transformation Cutscene */}
+      {screen === 'body_infected' && audioRef.current && (
+        <BodyInfectedCutscene
+          characterId={normalizeCharacterId(selectedCharacter)}
+          audio={audioRef.current}
+          subtitleSize={settings.subtitleSize}
+          onComplete={finishBodyInfected}
+          onSkip={finishBodyInfected}
+        />
+      )}
+
       {/* Dynamic 3D Cinematic Cutscene (Level Intros & Level Outros / Finales) */}
       {screen === 'level_cutscene' && audioRef.current && (
         <LevelCutsceneViewer
           targetId={activeCutsceneTarget}
+          characterId={normalizeCharacterId(selectedCharacter)}
           audio={audioRef.current}
           subtitleSize={settings.subtitleSize}
           onComplete={() => {
             if (isArchiveReplay) {
               setScreen('menu');
               setCinemaArchiveOpen(true);
+            } else if (activeCutsceneTarget === 'pz_prologue') {
+              launchMission('pz_01', 'patient_zero', null, 'none', false);
+            } else if (activeCutsceneTarget === 'pz_12_outro') {
+              const curCamp = loadCampaignState();
+              const existing = curCamp.cinematicsViewedIds || ['cutscene_intro'];
+              if (!existing.includes('pz_ending')) {
+                curCamp.cinematicsViewedIds = Array.from(new Set([...existing, 'pz_ending']));
+                saveCampaignState(curCamp);
+                setCampaign(curCamp);
+              }
+              setActiveCutsceneTarget('pz_ending');
             } else if (activeCutsceneTarget.endsWith('_intro')) {
               if (pendingMissionRef.current) {
                 launchMission(
@@ -644,6 +763,17 @@ export default function App() {
             if (isArchiveReplay) {
               setScreen('menu');
               setCinemaArchiveOpen(true);
+            } else if (activeCutsceneTarget === 'pz_prologue') {
+              launchMission('pz_01', 'patient_zero', null, 'none', false);
+            } else if (activeCutsceneTarget === 'pz_12_outro') {
+              const curCamp = loadCampaignState();
+              const existing = curCamp.cinematicsViewedIds || ['cutscene_intro'];
+              if (!existing.includes('pz_ending')) {
+                curCamp.cinematicsViewedIds = Array.from(new Set([...existing, 'pz_ending']));
+                saveCampaignState(curCamp);
+                setCampaign(curCamp);
+              }
+              setActiveCutsceneTarget('pz_ending');
             } else if (activeCutsceneTarget.endsWith('_intro')) {
               if (pendingMissionRef.current) {
                 launchMission(
@@ -675,30 +805,89 @@ export default function App() {
       {screen === 'menu' && (
         <div className="relative z-10 w-full h-full overflow-y-auto flex flex-col justify-between p-5 sm:p-8 lg:px-12 lg:py-7 bg-gradient-to-r from-black/85 via-black/45 to-transparent">
           <div className="flex items-center justify-between text-xs font-mono-tech text-zinc-400">
-            <span>YEAR 3062 AD · 12-CHAPTER SURVIVAL HORROR CAMPAIGN</span>
-            <span>OPERATIVE: {activeChar.callsign}</span>
+            <span>
+              {isPzMode
+                ? 'YEAR 3059 AD · 12-CHAPTER OUTBREAK ORIGIN CAMPAIGN'
+                : 'YEAR 3062 AD · 12-CHAPTER SURVIVAL HORROR CAMPAIGN'}
+            </span>
+            <span>
+              {isPzMode ? 'HOST: SUBJECT 01 (DANIEL VANCE)' : `OPERATIVE: ${activeChar.callsign}`}
+            </span>
           </div>
 
           <div className="max-w-xl space-y-4 my-auto py-3">
+            {/* Campaign Perspective Switcher */}
+            <div className="grid grid-cols-2 gap-2 max-w-xl">
+              <button
+                onClick={() => {
+                  audioRef.current?.playClick(true);
+                  updateCampaign({ ...campaign, activeCampaignMode: 'vanguard' });
+                }}
+                className={`px-3 py-2 border text-left transition-colors cursor-pointer ${
+                  !isPzMode
+                    ? 'border-red-500 bg-red-950/60 text-zinc-100'
+                    : 'border-zinc-800 bg-[#0b0d12]/80 text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                <div className="text-[9px] font-mono-tech text-red-400 tracking-widest">
+                  SURVIVOR CAMPAIGN
+                </div>
+                <div className="font-display text-xs font-bold tracking-wider">
+                  VANGUARD ({completedMainCount}/12)
+                </div>
+              </button>
+              <button
+                onClick={() => {
+                  audioRef.current?.playClick(true);
+                  updateCampaign({ ...campaign, activeCampaignMode: 'patient_zero' });
+                }}
+                className={`px-3 py-2 border text-left transition-colors cursor-pointer ${
+                  isPzMode
+                    ? 'border-rose-500 bg-rose-950/60 text-zinc-100'
+                    : 'border-zinc-800 bg-[#0b0d12]/80 text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                <div className="text-[9px] font-mono-tech text-rose-400 tracking-widest">
+                  FIRST INFECTED MODE
+                </div>
+                <div className="font-display text-xs font-bold tracking-wider">
+                  PATIENT ZERO ({completedPzCount}/12)
+                </div>
+              </button>
+            </div>
+
             <div className="space-y-2">
               <p className="text-xs font-mono-tech tracking-[0.25em] text-red-500">
-                THE METEORS WERE ONLY THE BEGINNING
+                {isPzMode
+                  ? 'BECOME THE ORIGIN OF THE CRIMSON PLAGUE'
+                  : 'THE METEORS WERE ONLY THE BEGINNING'}
               </p>
               <h1 className="font-display text-3xl sm:text-5xl font-bold tracking-tight text-zinc-100 leading-[0.98]">
-                THE WORLD HAS ROTTEN
+                {isPzMode ? 'PATIENT ZERO' : 'THE WORLD HAS ROTTEN'}
               </h1>
               <p className="text-xs sm:text-sm text-zinc-300 max-w-md leading-relaxed">
-                Three years after THEY infected Earth’s metals and hijacked the HELIOS satellite grid,
-                descend from the ruined Quarantine Zone to the alien chamber beneath the crust.
+                {isPzMode
+                  ? 'Begin your night shift as cryo-technician Daniel Vance, shatter the meteor sample pod, stalk defenders with melee claws and spore bursts, and convert humanity into your hive.'
+                  : 'Three years after THEY infected Earth’s metals and hijacked the HELIOS satellite grid, descend from the ruined Quarantine Zone to the alien chamber beneath the crust.'}
               </p>
             </div>
 
             <nav className="grid grid-cols-1 sm:grid-cols-2 gap-2 w-full max-w-xl">
               <button
-                onClick={() => launchOpeningCutscene(selectedCharacter)}
-                className="sm:col-span-2 w-full flex items-center justify-between px-4 py-2.5 text-sm bg-red-700 hover:bg-red-600 text-white font-display font-semibold tracking-wider transition-colors cursor-pointer"
+                onClick={() =>
+                  isPzMode
+                    ? startPatientZeroCampaign()
+                    : launchOpeningCutscene(selectedCharacter)
+                }
+                className={`sm:col-span-2 w-full flex items-center justify-between px-4 py-2.5 text-sm text-white font-display font-semibold tracking-wider transition-colors cursor-pointer ${
+                  isPzMode
+                    ? 'bg-rose-700 hover:bg-rose-600'
+                    : 'bg-red-700 hover:bg-red-600'
+                }`}
               >
-                <span>NEW CAMPAIGN (CH.01)</span>
+                <span>
+                  {isPzMode ? 'NEW OUTBREAK CAMPAIGN (CH.01)' : 'NEW CAMPAIGN (CH.01)'}
+                </span>
                 <ChevronRight className="w-4 h-4" />
               </button>
 
@@ -756,7 +945,11 @@ export default function App() {
                 }}
                 className="w-full flex items-center justify-between px-3.5 py-2 text-xs sm:text-sm bg-[#0b0d12]/90 hover:bg-zinc-900 border border-zinc-800 text-zinc-200 font-display font-semibold tracking-wider transition-colors cursor-pointer"
               >
-                <span>CHAPTERS ({completedMainCount}/12)</span>
+                <span>
+                  {isPzMode
+                    ? `OUTBREAK (${completedPzCount}/12)`
+                    : `CHAPTERS (${completedMainCount}/12)`}
+                </span>
                 <Crosshair className="w-4 h-4 text-red-400 shrink-0" />
               </button>
 
@@ -772,7 +965,7 @@ export default function App() {
                   <span className="truncate">CINEMATIC ARCHIVE</span>
                 </div>
                 <span className="font-mono-tech text-[10px] text-red-400 shrink-0">
-                  {campaign.cinematicsViewedIds?.length || 1}/14
+                  {campaign.cinematicsViewedIds?.length || 1}/54
                 </span>
               </button>
 
@@ -790,13 +983,14 @@ export default function App() {
               <button
                 onClick={() => {
                   audioRef.current?.playClick(true);
-                  setMenuWorkbenchOpen(true);
+                  if (isPzMode) setBiomassModalOpen(true);
+                  else setMenuWorkbenchOpen(true);
                 }}
                 className="w-full flex items-center justify-between px-3.5 py-2 text-xs sm:text-sm bg-[#0b0d12]/90 hover:bg-zinc-900 border border-zinc-800 text-zinc-200 font-display font-semibold tracking-wider transition-colors cursor-pointer"
               >
-                <span>WORKBENCH</span>
+                <span>{isPzMode ? 'BIOMASS MUTATIONS' : 'WORKBENCH'}</span>
                 <span className="font-mono-tech text-[10px] text-amber-400 tabular-nums shrink-0">
-                  {campaign.salvageCores} CORES
+                  {isPzMode ? `${campaign.pzBiomassCores ?? 0} BIOMASS` : `${campaign.salvageCores} CORES`}
                 </span>
               </button>
 
@@ -842,10 +1036,12 @@ export default function App() {
 
           <div className="flex flex-wrap items-center justify-between gap-4 text-xs font-mono-tech text-zinc-500 tabular-nums pt-2">
             <span>
-              PROGRESS: {completedMainCount}/12 CHAPTERS · {campaign.collectedLoreIds.length}/36 LOGS ·{' '}
-              {campaign.secretsFoundIds.length}/12 SECRETS
+              VANGUARD: {completedMainCount}/12 · OUTBREAK: {completedPzCount}/12 · INFECTED HOSTS:{' '}
+              {campaign.pzTotalInfected ?? 0}
             </span>
-            <span>SALVAGE CORES: {campaign.salvageCores}</span>
+            <span>
+              SALVAGE CORES: {campaign.salvageCores} · BIOMASS CORES: {campaign.pzBiomassCores ?? 0}
+            </span>
           </div>
         </div>
       )}
@@ -878,7 +1074,15 @@ export default function App() {
                 <span>REPLAY INTRO</span>
               </button>
               <button
-                onClick={() => launchMission('mission_01', activeChar.id, null, 'none', false)}
+                onClick={() =>
+                  launchMission(
+                    activeChar.id === 'patient_zero' ? 'pz_01' : 'mission_01',
+                    activeChar.id,
+                    null,
+                    'none',
+                    false
+                  )
+                }
                 className="px-4 py-2 bg-red-700 hover:bg-red-600 text-xs font-mono-tech font-semibold text-white cursor-pointer"
               >
                 DEPLOY AS {activeChar.callsign}
@@ -1179,40 +1383,61 @@ export default function App() {
                 </button>
               ))}
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 onClick={() => setCinemaArchiveOpen(true)}
                 className="px-3 py-1.5 border border-red-800/80 bg-red-950/40 hover:bg-red-900/50 text-xs font-mono-tech text-red-300 flex items-center gap-1.5 cursor-pointer"
               >
                 <Film className="w-3.5 h-3.5" />
-                <span>THEATRE ({campaign.cinematicsViewedIds?.length || 1}/14)</span>
+                <span>THEATRE ({campaign.cinematicsViewedIds?.length || 1}/54)</span>
               </button>
-              <button
-                onClick={() => setMenuWorkbenchOpen(true)}
-                className="px-3 py-1.5 border border-amber-600/70 bg-amber-950/40 hover:bg-amber-900/50 text-xs font-mono-tech text-amber-300 flex items-center gap-1.5 cursor-pointer"
-              >
-                <Wrench className="w-3.5 h-3.5" />
-                <span>WORKBENCH ({campaign.salvageCores})</span>
-              </button>
+              {isPzMode ? (
+                <button
+                  onClick={() => setBiomassModalOpen(true)}
+                  className="px-3 py-1.5 border border-rose-600/80 bg-rose-950/50 hover:bg-rose-900/60 text-xs font-mono-tech text-rose-200 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Dna className="w-3.5 h-3.5" />
+                  <span>MUTATIONS ({campaign.pzBiomassCores ?? 0})</span>
+                </button>
+              ) : (
+                <button
+                  onClick={() => setMenuWorkbenchOpen(true)}
+                  className="px-3 py-1.5 border border-amber-600/70 bg-amber-950/40 hover:bg-amber-900/50 text-xs font-mono-tech text-amber-300 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Wrench className="w-3.5 h-3.5" />
+                  <span>WORKBENCH ({campaign.salvageCores})</span>
+                </button>
+              )}
               <button
                 onClick={() =>
-                  updateCampaign({
-                    ...campaign,
-                    unlockAllChapters: !campaign.unlockAllChapters,
-                  })
+                  isPzMode
+                    ? updateCampaign({
+                        ...campaign,
+                        pzUnlockAllChapters: !campaign.pzUnlockAllChapters,
+                      })
+                    : updateCampaign({
+                        ...campaign,
+                        unlockAllChapters: !campaign.unlockAllChapters,
+                      })
                 }
                 className={`px-3 py-1.5 border text-xs font-mono-tech flex items-center gap-1.5 cursor-pointer ${
-                  campaign.unlockAllChapters
+                  (isPzMode ? campaign.pzUnlockAllChapters : campaign.unlockAllChapters)
                     ? 'border-emerald-600 bg-emerald-950/50 text-emerald-300'
                     : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-500'
                 }`}
               >
-                {campaign.unlockAllChapters ? (
+                {(isPzMode ? campaign.pzUnlockAllChapters : campaign.unlockAllChapters) ? (
                   <Unlock className="w-3.5 h-3.5" />
                 ) : (
                   <Lock className="w-3.5 h-3.5" />
                 )}
-                <span>{campaign.unlockAllChapters ? 'ALL UNLOCKED' : 'UNLOCK ALL CHAPTERS'}</span>
+                <span>
+                  {(isPzMode ? campaign.pzUnlockAllChapters : campaign.unlockAllChapters)
+                    ? 'ALL UNLOCKED'
+                    : isPzMode
+                      ? 'UNLOCK ALL OUTBREAK CHAPTERS'
+                      : 'UNLOCK ALL CHAPTERS'}
+                </span>
               </button>
             </div>
           </header>
@@ -1220,54 +1445,133 @@ export default function App() {
           <div className="flex-1 overflow-y-auto p-6 max-w-6xl w-full mx-auto space-y-5">
             {missionTab === 'missions' && (
               <>
-                {/* Campaign Progress Tracker Bar */}
-                <div className="border border-zinc-800 bg-[#090b10] p-4 grid grid-cols-2 sm:grid-cols-5 gap-4 text-xs font-mono-tech tabular-nums">
-                  <div>
-                    <div className="text-zinc-500">CHAPTERS CLEARED</div>
-                    <div className="text-base font-bold text-zinc-100 mt-0.5">
-                      {completedMainCount} / 12
+                {/* Dual Campaign Switcher */}
+                <div className="grid grid-cols-2 gap-3">
+                  <button
+                    onClick={() => updateCampaign({ ...campaign, activeCampaignMode: 'vanguard' })}
+                    className={`p-3 border text-left cursor-pointer transition-colors ${
+                      !isPzMode
+                        ? 'border-red-500 bg-red-950/45 text-zinc-100'
+                        : 'border-zinc-800 bg-[#090b10] text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    <div className="text-[10px] font-mono-tech text-red-400 tracking-widest">
+                      CAMPAIGN A // SOLDIER PERSPECTIVE
                     </div>
-                  </div>
-                  <div>
-                    <div className="text-zinc-500">ARCHIVES RECOVERED</div>
-                    <div className="text-base font-bold text-sky-400 mt-0.5">
-                      {campaign.collectedLoreIds.length} / 36
+                    <div className="font-display text-base font-bold">
+                      VANGUARD SURVIVOR (12 CHAPTERS + CRUCIBLE)
                     </div>
-                  </div>
-                  <div>
-                    <div className="text-zinc-500">SECRET CACHES</div>
-                    <div className="text-base font-bold text-amber-400 mt-0.5">
-                      {campaign.secretsFoundIds.length} / 12
+                  </button>
+                  <button
+                    onClick={() => updateCampaign({ ...campaign, activeCampaignMode: 'patient_zero' })}
+                    className={`p-3 border text-left cursor-pointer transition-colors ${
+                      isPzMode
+                        ? 'border-rose-500 bg-rose-950/45 text-zinc-100'
+                        : 'border-zinc-800 bg-[#090b10] text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    <div className="text-[10px] font-mono-tech text-rose-400 tracking-widest">
+                      CAMPAIGN B // FIRST INFECTED PERSPECTIVE
                     </div>
-                  </div>
-                  <div>
-                    <div className="text-zinc-500">SALVAGE CORES</div>
-                    <div className="text-base font-bold text-amber-300 mt-0.5">
-                      {campaign.salvageCores}
+                    <div className="font-display text-base font-bold">
+                      PATIENT ZERO OUTBREAK (12 CHAPTERS)
                     </div>
-                  </div>
-                  <div className="flex items-center justify-end">
-                    <button
-                      onClick={() => {
-                        const fresh = resetCampaignState();
-                        setCampaign(fresh);
-                        localStorage.removeItem(SAVE_STORAGE_KEY);
-                        setSavedCheckpoint(null);
-                      }}
-                      className="px-3 py-1.5 border border-zinc-800 hover:border-red-600 text-[11px] text-zinc-400 hover:text-red-300 cursor-pointer"
-                    >
-                      RESET CAMPAIGN
-                    </button>
-                  </div>
+                  </button>
                 </div>
 
+                {/* Campaign Progress Tracker Bar */}
+                {isPzMode ? (
+                  <div className="border border-rose-900/60 bg-[#0b070c] p-4 grid grid-cols-2 sm:grid-cols-5 gap-4 text-xs font-mono-tech tabular-nums">
+                    <div>
+                      <div className="text-zinc-500">OUTBREAK CHAPTERS</div>
+                      <div className="text-base font-bold text-rose-300 mt-0.5">
+                        {completedPzCount} / 12
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-zinc-500">HOSTS INFECTED</div>
+                      <div className="text-base font-bold text-purple-300 mt-0.5">
+                        {campaign.pzTotalInfected ?? 0}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-zinc-500">MUTATION RANK</div>
+                      <div className="text-base font-bold text-sky-300 mt-0.5">
+                        {(campaign.pzMutations?.clawLevel ?? 0) +
+                          (campaign.pzMutations?.sporeLevel ?? 0) +
+                          (campaign.pzMutations?.stealthLevel ?? 0) +
+                          (campaign.pzMutations?.hordeLevel ?? 0)}{' '}
+                        / 12
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-zinc-500">BIOMASS CORES</div>
+                      <div className="text-base font-bold text-rose-400 mt-0.5">
+                        {campaign.pzBiomassCores ?? 0}
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-end">
+                      <button
+                        onClick={startPatientZeroCampaign}
+                        className="px-3 py-1.5 bg-rose-700 hover:bg-rose-600 text-[11px] font-semibold text-white cursor-pointer"
+                      >
+                        PLAY PROLOGUE
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="border border-zinc-800 bg-[#090b10] p-4 grid grid-cols-2 sm:grid-cols-5 gap-4 text-xs font-mono-tech tabular-nums">
+                    <div>
+                      <div className="text-zinc-500">CHAPTERS CLEARED</div>
+                      <div className="text-base font-bold text-zinc-100 mt-0.5">
+                        {completedMainCount} / 12
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-zinc-500">ARCHIVES RECOVERED</div>
+                      <div className="text-base font-bold text-sky-400 mt-0.5">
+                        {campaign.collectedLoreIds.length} / 36
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-zinc-500">SECRET CACHES</div>
+                      <div className="text-base font-bold text-amber-400 mt-0.5">
+                        {campaign.secretsFoundIds.length} / 12
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-zinc-500">SALVAGE CORES</div>
+                      <div className="text-base font-bold text-amber-300 mt-0.5">
+                        {campaign.salvageCores}
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-end">
+                      <button
+                        onClick={() => {
+                          const fresh = resetCampaignState();
+                          setCampaign(fresh);
+                          localStorage.removeItem(SAVE_STORAGE_KEY);
+                          setSavedCheckpoint(null);
+                        }}
+                        className="px-3 py-1.5 border border-zinc-800 hover:border-red-600 text-[11px] text-zinc-400 hover:text-red-300 cursor-pointer"
+                      >
+                        RESET CAMPAIGN
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                  {MISSIONS.map((m) => {
-                    const isUnlocked =
-                      m.isBonusArena ||
-                      campaign.unlockAllChapters ||
-                      m.number <= campaign.unlockedLevel;
-                    const isCleared = campaign.completedMissionIds.includes(m.id);
+                  {(isPzMode ? PATIENT_ZERO_MISSIONS : MISSIONS).map((m) => {
+                    const isUnlocked = isPzMode
+                      ? Boolean(campaign.pzUnlockAllChapters) ||
+                        m.number <= (campaign.pzUnlockedLevel ?? 1)
+                      : m.isBonusArena ||
+                        campaign.unlockAllChapters ||
+                        m.number <= campaign.unlockedLevel;
+                    const isCleared = isPzMode
+                      ? (campaign.pzCompletedMissionIds ?? []).includes(m.id)
+                      : campaign.completedMissionIds.includes(m.id);
 
                     return (
                       <div
@@ -1275,17 +1579,31 @@ export default function App() {
                         className={`border p-4 flex flex-col justify-between space-y-4 ${
                           m.isBonusArena
                             ? 'border-amber-700/80 bg-[#120e08]'
-                            : isUnlocked
-                              ? 'border-red-800/80 bg-[#0d0a0c]'
-                              : 'border-zinc-800/80 bg-[#090b0f]/90 opacity-65'
+                            : isPzMode
+                              ? isUnlocked
+                                ? 'border-rose-800/80 bg-[#11080f]'
+                                : 'border-zinc-800/80 bg-[#090b0f]/90 opacity-65'
+                              : isUnlocked
+                                ? 'border-red-800/80 bg-[#0d0a0c]'
+                                : 'border-zinc-800/80 bg-[#090b0f]/90 opacity-65'
                         }`}
                       >
                         <div className="space-y-1.5">
                           <div className="flex items-center justify-between text-[11px] font-mono-tech">
-                            <span className={m.isBonusArena ? 'text-amber-400' : 'text-red-400'}>
+                            <span
+                              className={
+                                m.isBonusArena
+                                  ? 'text-amber-400'
+                                  : isPzMode
+                                    ? 'text-rose-400'
+                                    : 'text-red-400'
+                              }
+                            >
                               {m.isBonusArena
                                 ? 'BONUS ARENA'
-                                : `LEVEL ${String(m.number).padStart(2, '0')}`}
+                                : isPzMode
+                                  ? `OUTBREAK CH.${String(m.number).padStart(2, '0')}`
+                                  : `LEVEL ${String(m.number).padStart(2, '0')}`}
                             </span>
                             <span className="text-zinc-400 truncate max-w-[170px]">{m.region}</span>
                           </div>
@@ -1299,7 +1617,9 @@ export default function App() {
                           </div>
                           <p className="text-xs text-zinc-400 leading-relaxed">{m.summary}</p>
                           <div className="pt-1 text-[11px] font-mono-tech text-zinc-500">
-                            THREAT: <span className="text-zinc-300">{m.primaryMonster}</span>
+                            {isPzMode ? 'TARGETS: ' : 'THREAT: '}
+                            <span className="text-zinc-300">{m.primaryMonster}</span>
+                            {isPzMode && m.infectedQuota ? ` · QUOTA ${m.infectedQuota}` : ''}
                             {m.hasZeroG && ' · ZERO-G'}
                             {m.hasFlooding && ' · FLOODED'}
                           </div>
@@ -1307,22 +1627,38 @@ export default function App() {
 
                         {isUnlocked ? (
                           <button
-                            onClick={() => launchMission(m.id, selectedCharacter, null, 'none', false)}
+                            onClick={() =>
+                              launchMission(
+                                m.id,
+                                isPzMode ? 'patient_zero' : selectedCharacter,
+                                null,
+                                'none',
+                                false
+                              )
+                            }
                             className={`w-full py-2 px-3 text-xs font-mono-tech font-semibold text-white flex items-center justify-center gap-2 cursor-pointer ${
                               m.isBonusArena
                                 ? 'bg-amber-700 hover:bg-amber-600'
-                                : 'bg-red-700 hover:bg-red-600'
+                                : isPzMode
+                                  ? 'bg-rose-700 hover:bg-rose-600'
+                                  : 'bg-red-700 hover:bg-red-600'
                             }`}
                           >
                             <Play className="w-3.5 h-3.5" />
                             <span>
-                              {m.isBossMission ? 'DEPLOY · BOSS CHAPTER' : 'DEPLOY CHAPTER'}
+                              {isPzMode
+                                ? m.isBossMission
+                                  ? 'UNLEASH OUTBREAK · BOSS'
+                                  : 'INFECT SECTOR'
+                                : m.isBossMission
+                                  ? 'DEPLOY · BOSS CHAPTER'
+                                  : 'DEPLOY CHAPTER'}
                             </span>
                           </button>
                         ) : (
                           <div className="w-full py-2 px-3 border border-zinc-800 text-xs font-mono-tech text-zinc-500 flex items-center justify-center gap-2">
                             <Lock className="w-3.5 h-3.5" />
-                            <span>COMPLETE LEVEL {String(m.number - 1).padStart(2, '0')}</span>
+                            <span>COMPLETE CHAPTER {String(m.number - 1).padStart(2, '0')}</span>
                           </div>
                         )}
                       </div>
@@ -1414,7 +1750,6 @@ export default function App() {
         className={`fixed inset-0 z-10 ${
           screen === 'playing' ||
           screen === 'paused' ||
-          screen === 'dead' ||
           screen === 'mission_complete'
             ? 'block'
             : 'hidden'
@@ -1469,6 +1804,26 @@ export default function App() {
             onTouchMove={(x, y) => engineRef.current?.setTouchMove(x, y)}
             onTouchLook={(dx, dy) => engineRef.current?.addTouchLook(dx, dy)}
             onTouchAction={(act) => engineRef.current?.triggerTouchAction(act)}
+          />
+        )}
+
+      {/* Atmospheric Mission Start Briefing Voiceover */}
+      {screen === 'playing' &&
+        missionBriefingSession &&
+        audioRef.current &&
+        !inventoryOpen &&
+        !databaseOpen &&
+        !activeEducationId &&
+        !hud?.activePuzzleId &&
+        !hud?.workbenchOpen &&
+        !hud?.endingChoiceOpen && (
+          <MissionBriefingNarration
+            key={missionBriefingSession.nonce}
+            mission={getMissionById(missionBriefingSession.missionId) ?? MISSIONS[0]}
+            characterId={missionBriefingSession.charId}
+            audio={audioRef.current}
+            settings={settings}
+            onComplete={() => setMissionBriefingSession(null)}
           />
         )}
 
@@ -1546,6 +1901,16 @@ export default function App() {
           audio={audioRef.current}
           onUpdateCampaign={updateCampaign}
           onClose={() => setMenuWorkbenchOpen(false)}
+        />
+      )}
+
+      {/* Patient Zero Biomass Mutation Chamber Modal */}
+      {biomassModalOpen && (
+        <BiomassMutationModal
+          campaign={campaign}
+          audio={audioRef.current}
+          onUpdateCampaign={updateCampaign}
+          onClose={() => setBiomassModalOpen(false)}
         />
       )}
 
@@ -1651,6 +2016,16 @@ export default function App() {
               </button>
               <button
                 onClick={() => {
+                  bodyInfectedReturnRef.current = 'dead';
+                  setScreen('body_infected');
+                }}
+                className="w-full py-3 bg-[#120709] hover:bg-red-950 border border-red-900/70 text-xs font-mono-tech text-red-300 flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Film className="w-3.5 h-3.5" />
+                <span>VIEW INFECTION MUTATION</span>
+              </button>
+              <button
+                onClick={() => {
                   stopGameEngine();
                   setScreen('menu');
                 }}
@@ -1670,7 +2045,11 @@ export default function App() {
             <p className="text-xs font-mono-tech tracking-[0.3em] text-red-500">
               {activeMissionId === 'mission_12'
                 ? 'CAMPAIGN FINALE'
-                : `CHAPTER ${String(currentMissionDef?.number ?? 1).padStart(2, '0')} COMPLETE`}
+                : activeMissionId === 'pz_12'
+                  ? 'OUTBREAK FINALE // HIVE ASCENSION'
+                  : isPatientZeroMissionId(activeMissionId)
+                    ? `OUTBREAK CH.${String(currentMissionDef?.number ?? 1).padStart(2, '0')} COMPLETE`
+                    : `CHAPTER ${String(currentMissionDef?.number ?? 1).padStart(2, '0')} COMPLETE`}
             </p>
             <h2 className="font-display text-4xl sm:text-5xl font-bold tracking-wider text-zinc-100">
               {finaleInfo?.title || 'THE WORLD HAS ROTTEN'}
@@ -1679,13 +2058,17 @@ export default function App() {
               {finaleInfo?.summary}
             </p>
 
-            {activeMissionId === 'mission_12' && (
+            {(activeMissionId === 'mission_12' || activeMissionId === 'pz_12') && (
               <div className="border-y border-red-900/70 py-5 space-y-1.5">
                 <div className="font-display text-2xl sm:text-3xl font-bold tracking-[0.22em] text-zinc-100">
-                  THE WORLD HAS ROTTEN.
+                  {activeMissionId === 'pz_12'
+                    ? 'EARTH IS ONE PULSE.'
+                    : 'THE WORLD HAS ROTTEN.'}
                 </div>
                 <div className="font-mono-tech text-xs sm:text-sm tracking-[0.25em] text-red-400">
-                  BUT SOMETHING IS STILL GROWING.
+                  {activeMissionId === 'pz_12'
+                    ? 'PATIENT ZERO BECAME THE PLANET.'
+                    : 'BUT SOMETHING IS STILL GROWING.'}
                 </div>
               </div>
             )}
@@ -1700,13 +2083,17 @@ export default function App() {
                   </div>
                 </div>
                 <div>
-                  <div className="text-zinc-500">HOSTILES</div>
+                  <div className="text-zinc-500">
+                    {isPatientZeroMissionId(activeMissionId) ? 'HOSTS INFECTED' : 'HOSTILES'}
+                  </div>
                   <div className="text-red-400 font-bold mt-0.5">
                     {finaleInfo.stats.enemiesDefeated}
                   </div>
                 </div>
                 <div>
-                  <div className="text-zinc-500">SALVAGE EARNED</div>
+                  <div className="text-zinc-500">
+                    {isPatientZeroMissionId(activeMissionId) ? 'BIOMASS EARNED' : 'SALVAGE EARNED'}
+                  </div>
                   <div className="text-amber-400 font-bold mt-0.5">
                     +{finaleInfo.stats.salvageEarned}
                   </div>
@@ -1724,23 +2111,43 @@ export default function App() {
             <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
               {nextMissionDef && (
                 <button
-                  onClick={() => launchMission(nextMissionDef.id, selectedCharacter, null)}
-                  className="px-6 py-3 bg-red-700 hover:bg-red-600 text-xs font-mono-tech font-semibold text-white cursor-pointer flex items-center gap-2"
+                  onClick={() =>
+                    launchMission(
+                      nextMissionDef.id,
+                      isPatientZeroMissionId(nextMissionDef.id) ? 'patient_zero' : selectedCharacter,
+                      null
+                    )
+                  }
+                  className={`px-6 py-3 text-xs font-mono-tech font-semibold text-white cursor-pointer flex items-center gap-2 ${
+                    isPatientZeroMissionId(nextMissionDef.id)
+                      ? 'bg-rose-700 hover:bg-rose-600'
+                      : 'bg-red-700 hover:bg-red-600'
+                  }`}
                 >
                   <span>
-                    PROCEED TO LEVEL {String(nextMissionDef.number).padStart(2, '0')}:{' '}
+                    PROCEED TO CHAPTER {String(nextMissionDef.number).padStart(2, '0')}:{' '}
                     {nextMissionDef.title}
                   </span>
                   <ChevronRight className="w-4 h-4" />
                 </button>
               )}
-              <button
-                onClick={() => setMenuWorkbenchOpen(true)}
-                className="px-5 py-3 border border-amber-600/80 bg-amber-950/40 hover:bg-amber-900/50 text-xs font-mono-tech text-amber-300 cursor-pointer flex items-center gap-2"
-              >
-                <Wrench className="w-3.5 h-3.5" />
-                <span>ARMORY WORKBENCH ({campaign.salvageCores})</span>
-              </button>
+              {isPatientZeroMissionId(activeMissionId) ? (
+                <button
+                  onClick={() => setBiomassModalOpen(true)}
+                  className="px-5 py-3 border border-rose-600/80 bg-rose-950/40 hover:bg-rose-900/50 text-xs font-mono-tech text-rose-200 cursor-pointer flex items-center gap-2"
+                >
+                  <Dna className="w-3.5 h-3.5" />
+                  <span>BIOMASS MUTATIONS ({campaign.pzBiomassCores ?? 0})</span>
+                </button>
+              ) : (
+                <button
+                  onClick={() => setMenuWorkbenchOpen(true)}
+                  className="px-5 py-3 border border-amber-600/80 bg-amber-950/40 hover:bg-amber-900/50 text-xs font-mono-tech text-amber-300 cursor-pointer flex items-center gap-2"
+                >
+                  <Wrench className="w-3.5 h-3.5" />
+                  <span>ARMORY WORKBENCH ({campaign.salvageCores})</span>
+                </button>
+              )}
               <button
                 onClick={() => setDatabaseOpen(true)}
                 className="px-5 py-3 border border-sky-700/80 bg-sky-950/40 hover:bg-sky-900/50 text-xs font-mono-tech text-sky-200 cursor-pointer flex items-center gap-2"
@@ -1761,7 +2168,11 @@ export default function App() {
                       ? campaign.secretEndingUnlocked
                         ? 'ending_secret'
                         : 'ending_regular'
-                      : (`level_${String(currentMissionDef?.number ?? 1).padStart(2, '0')}_outro` as CutsceneTargetId)
+                      : isPatientZeroMissionId(activeMissionId)
+                        ? activeMissionId === 'pz_12'
+                          ? 'pz_ending'
+                          : (`pz_${String(currentMissionDef?.number ?? 1).padStart(2, '0')}_outro` as CutsceneTargetId)
+                        : (`level_${String(currentMissionDef?.number ?? 1).padStart(2, '0')}_outro` as CutsceneTargetId)
                   );
                   setIsArchiveReplay(false);
                   setScreen('level_cutscene');
@@ -1827,6 +2238,11 @@ export default function App() {
           campaign={campaign}
           onSelectCutscene={(targetId) => {
             setCinemaArchiveOpen(false);
+            if (targetId === 'body_infected') {
+              bodyInfectedReturnRef.current = 'archive';
+              setScreen('body_infected');
+              return;
+            }
             setActiveCutsceneTarget(targetId);
             setIsArchiveReplay(true);
             setScreen('level_cutscene');
@@ -1839,6 +2255,7 @@ export default function App() {
       {databaseOpen && (
         <ScientificDatabaseModal
           discoveredIds={campaign.discoveredEducationIds || ['edu_meteor']}
+          discoveredInfectionIds={campaign.discoveredInfectionIds || ['inf_daniel_vance']}
           onSelectEntry={(entryId) => {
             setDatabaseOpen(false);
             recordEducationDiscovery(entryId);

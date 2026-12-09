@@ -13,6 +13,10 @@ import {
   WeaponUpgradeState,
   WorldRegionDef,
 } from './types';
+import {
+  PATIENT_ZERO_CHARACTER,
+  PATIENT_ZERO_MISSIONS,
+} from './patientZeroData';
 
 export function normalizeCharacterId(id?: string | null): CharacterId {
   if (
@@ -27,7 +31,8 @@ export function normalizeCharacterId(id?: string | null): CharacterId {
     id === 'brute' ||
     id === 'nyx' ||
     id === 'zero' ||
-    id === 'god'
+    id === 'god' ||
+    id === 'patient_zero'
   ) {
     return id;
   }
@@ -510,6 +515,7 @@ export const CHARACTERS: Record<CharacterId, CharacterDef> = {
     trimColor: '#eab308',
     visorColor: '#fef08a',
   },
+  patient_zero: PATIENT_ZERO_CHARACTER,
 };
 
 export const CHARACTER_LIST: CharacterDef[] = [
@@ -1746,7 +1752,27 @@ export const DEFAULT_CAMPAIGN_STATE: CampaignState = {
   totalKills: 0,
   cinematicsViewedIds: ['cutscene_intro'],
   discoveredEducationIds: ['edu_meteor'],
+  discoveredInfectionIds: ['inf_daniel_vance'],
+  activeCampaignMode: 'vanguard',
+  pzUnlockedLevel: 1,
+  pzCompletedMissionIds: [],
+  pzUnlockAllChapters: false,
+  pzBiomassCores: 2,
+  pzTotalInfected: 0,
+  pzMutations: {
+    clawLevel: 0,
+    sporeLevel: 0,
+    stealthLevel: 0,
+    hordeLevel: 0,
+  },
 };
+
+export function getMissionById(missionId: string): MissionDef | undefined {
+  return (
+    MISSIONS.find((m) => m.id === missionId) ||
+    PATIENT_ZERO_MISSIONS.find((m) => m.id === missionId)
+  );
+}
 
 export function loadCampaignState(): CampaignState {
   try {
@@ -1765,6 +1791,7 @@ export function loadCampaignState(): CampaignState {
         }
       }
     }
+    const pzMut = parsed.pzMutations;
     return {
       ...DEFAULT_CAMPAIGN_STATE,
       ...parsed,
@@ -1782,6 +1809,21 @@ export function loadCampaignState(): CampaignState {
       discoveredEducationIds: Array.from(
         new Set(['edu_meteor', ...(parsed.discoveredEducationIds ?? [])])
       ),
+      discoveredInfectionIds: Array.from(
+        new Set(['inf_daniel_vance', ...(parsed.discoveredInfectionIds ?? [])])
+      ),
+      activeCampaignMode: parsed.activeCampaignMode === 'patient_zero' ? 'patient_zero' : 'vanguard',
+      pzUnlockedLevel: Math.max(1, Math.min(12, parsed.pzUnlockedLevel ?? 1)),
+      pzCompletedMissionIds: parsed.pzCompletedMissionIds ?? [],
+      pzUnlockAllChapters: Boolean(parsed.pzUnlockAllChapters),
+      pzBiomassCores: Math.max(0, parsed.pzBiomassCores ?? 2),
+      pzTotalInfected: Math.max(0, parsed.pzTotalInfected ?? 0),
+      pzMutations: {
+        clawLevel: Math.min(3, Math.max(0, pzMut?.clawLevel ?? 0)),
+        sporeLevel: Math.min(3, Math.max(0, pzMut?.sporeLevel ?? 0)),
+        stealthLevel: Math.min(3, Math.max(0, pzMut?.stealthLevel ?? 0)),
+        hordeLevel: Math.min(3, Math.max(0, pzMut?.hordeLevel ?? 0)),
+      },
     };
   } catch {
     return { ...DEFAULT_CAMPAIGN_STATE, weaponUpgrades: createDefaultUpgrades() };

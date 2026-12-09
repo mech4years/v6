@@ -4,7 +4,6 @@ import {
   BookOpen,
   Camera,
   Flashlight,
-  HeartPulse,
   Pause,
   Radio,
   Shield,
@@ -22,6 +21,7 @@ import {
   TouchAction,
 } from '../game/types';
 import { GeigerCounterWidget } from './GeigerCounterWidget';
+import { HeartbeatMonitor } from './HeartbeatMonitor';
 import { MobileTouchControls } from './MobileTouchControls';
 import { OperativeFaceCam3D } from './OperativeFaceCam3D';
 
@@ -109,7 +109,6 @@ export const GameHud: React.FC<Props> = ({
 
   const heartbeatVignetteRef = useRef<HTMLDivElement>(null);
   const heartbeatRingRef = useRef<HTMLDivElement>(null);
-  const heartIconRef = useRef<HTMLSpanElement>(null);
   const threatVignetteRef = useRef<HTMLDivElement>(null);
   const threatEdgeFlashRef = useRef<HTMLDivElement>(null);
   const threatBannerRef = useRef<HTMLDivElement>(null);
@@ -161,18 +160,7 @@ export const GameHud: React.FC<Props> = ({
         }
       }
 
-      if (heartIconRef.current) {
-        const iconPulse = reduced
-          ? 0
-          : computeLubDubPulse(
-              now,
-              h.lastHeartbeatAt,
-              h.heartbeatBpm,
-              Math.max(0.22, intensity)
-            );
-        const iconScale = 1 + iconPulse * (0.16 + intensity * 0.24);
-        heartIconRef.current.style.transform = `scale(${iconScale.toFixed(3)})`;
-      }
+      // Threat intensity interpolation follows below
 
       // Smoothly ramp proximity threat intensity in/out for seamless entry & exit fades
       const targetThreat =
@@ -378,12 +366,26 @@ export const GameHud: React.FC<Props> = ({
         />
       )}
 
+      {/* Patient Zero Progressive Infection Vein Vignette */}
+      {hud.isPatientZeroMode && (hud.pzHudVeinAlpha ?? 0) > 0 && (
+        <div
+          className="fixed inset-0 pointer-events-none transition-opacity duration-700 z-0"
+          style={{
+            opacity: Math.min(0.92, hud.pzHudVeinAlpha ?? 0.1),
+            boxShadow:
+              'inset 0 0 110px 42px rgba(136, 19, 55, 0.65), inset 0 0 55px 16px rgba(88, 28, 135, 0.45)',
+            background:
+              'radial-gradient(circle at center, transparent 62%, rgba(159, 18, 57, 0.12) 82%, rgba(76, 5, 25, 0.38) 100%)',
+          }}
+        />
+      )}
+
       {/* Top Row: Objective + Geiger Counter (Left), Compass & Alerts (Center), Quick Actions & Minimap (Right) */}
       <div className="flex items-start justify-between p-4 sm:p-5 gap-4">
-        {/* Top-Left Column: Minimalist Objective + Geiger Dosimeter */}
+        {/* Top-Left Column: Minimalist Objective + Radial Infection Spread Meter / Geiger Dosimeter */}
         <div className="flex flex-col items-start gap-2.5 max-w-xs sm:max-w-sm">
-          <div className="border-l-2 border-sky-400/80 pl-3 py-0.5">
-            <div className="flex items-center gap-2 text-[11px] font-mono-tech tracking-widest text-sky-300">
+          <div className={`pl-3 py-0.5 border-l-2 ${hud.isPatientZeroMode ? 'border-rose-500/90' : 'border-sky-400/80'}`}>
+            <div className={`flex items-center gap-2 text-[11px] font-mono-tech tracking-widest ${hud.isPatientZeroMode ? 'text-rose-300' : 'text-sky-300'}`}>
               <span>OBJECTIVE</span>
               <span aria-hidden="true">·</span>
               <span className="text-zinc-300">{charDef.callsign}</span>
@@ -413,14 +415,47 @@ export const GameHud: React.FC<Props> = ({
                 {hud.subObjectiveProgress}
               </div>
             )}
-            <div className="flex items-center gap-2.5 text-[11px] font-mono-tech text-zinc-300/85 mt-1 tabular-nums">
-              <span className="text-amber-300">SALVAGE {hud.salvageCores}</span>
-              {hud.secretsTotalInLevel > 0 && (
+            <div className="flex flex-wrap items-center gap-2.5 text-[11px] font-mono-tech text-zinc-300/85 mt-1 tabular-nums">
+              {hud.isPatientZeroMode ? (
                 <>
-                  <span className="text-zinc-500">·</span>
-                  <span>
-                    SECRETS {hud.secretsFoundInLevel}/{hud.secretsTotalInLevel}
+                  <span className="text-rose-300 font-semibold">
+                    BIOMASS {hud.biomassCores ?? 0}
                   </span>
+                  <span className="text-zinc-500">·</span>
+                  <span className="text-purple-300">
+                    HORDE {hud.alliedHordeCount ?? 0}
+                  </span>
+                  <span className="text-zinc-500">·</span>
+                  <span
+                    className={`font-semibold ${
+                      hud.stealthState === 'HIDDEN'
+                        ? 'text-emerald-300'
+                        : hud.stealthState === 'CAUTIOUS'
+                          ? 'text-amber-300'
+                          : 'text-red-400'
+                    }`}
+                  >
+                    {hud.stealthState === 'HIDDEN'
+                      ? '● HIDDEN'
+                      : hud.stealthState === 'CAUTIOUS'
+                        ? '▲ CAUTIOUS'
+                        : hud.stealthState === 'SPOTTED'
+                          ? '✖ SPOTTED'
+                          : '⚠ HUNTED'}{' '}
+                    {hud.stealthVisibility ?? 0}%
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="text-amber-300">SALVAGE {hud.salvageCores}</span>
+                  {hud.secretsTotalInLevel > 0 && (
+                    <>
+                      <span className="text-zinc-500">·</span>
+                      <span>
+                        SECRETS {hud.secretsFoundInLevel}/{hud.secretsTotalInLevel}
+                      </span>
+                    </>
+                  )}
                 </>
               )}
               {hud.inZeroG && <span className="text-sky-300 font-semibold">· ZERO-G</span>}
@@ -433,11 +468,116 @@ export const GameHud: React.FC<Props> = ({
             )}
           </div>
 
-          <GeigerCounterWidget
-            hud={hud}
-            reducedMotion={settings.reducedMotion}
-            onToggleMute={onToggleGeigerMute}
-          />
+          {/* Radial Infection Spread Meter (Patient Zero Mode) */}
+          {hud.isPatientZeroMode ? (
+            <div className="w-full bg-black/85 border border-rose-900/60 p-2.5 flex items-center gap-3 shadow-[0_0_24px_rgba(225,29,72,0.18)]">
+              {/* Circular SVG Radial Meter */}
+              <div className="relative w-16 h-16 flex-shrink-0 flex items-center justify-center">
+                <svg className="w-full h-full -rotate-90 transform" viewBox="0 0 76 76">
+                  {/* Outer track */}
+                  <circle
+                    cx="38"
+                    cy="38"
+                    r="31"
+                    className="stroke-rose-950/70"
+                    strokeWidth="5.5"
+                    fill="transparent"
+                  />
+                  {/* Subtle tick ring */}
+                  <circle
+                    cx="38"
+                    cy="38"
+                    r="24"
+                    className="stroke-rose-900/30"
+                    strokeWidth="1"
+                    strokeDasharray="3 4"
+                    fill="transparent"
+                  />
+                  {/* Radial progress arc */}
+                  <circle
+                    cx="38"
+                    cy="38"
+                    r="31"
+                    stroke="currentColor"
+                    strokeWidth="5.5"
+                    strokeDasharray={194.78}
+                    strokeDashoffset={
+                      194.78 *
+                      (1 -
+                        Math.min(
+                          1.0,
+                          (hud.infectedCount ?? 0) / Math.max(1, hud.infectedQuota ?? 8)
+                        ))
+                    }
+                    strokeLinecap="round"
+                    fill="transparent"
+                    className={`transition-all duration-500 ${
+                      (hud.infectedCount ?? 0) >= (hud.infectedQuota ?? 8)
+                        ? 'text-emerald-400 stroke-emerald-400 drop-shadow-[0_0_8px_rgba(52,211,153,0.85)]'
+                        : 'text-rose-500 stroke-rose-500 drop-shadow-[0_0_8px_rgba(244,63,94,0.75)]'
+                    }`}
+                  />
+                </svg>
+                {/* Center Dial Content */}
+                <div className="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none">
+                  <span className="text-[11px] font-mono-tech font-bold text-rose-200 leading-none">
+                    {Math.round(
+                      Math.min(
+                        1.0,
+                        (hud.infectedCount ?? 0) / Math.max(1, hud.infectedQuota ?? 8)
+                      ) * 100
+                    )}%
+                  </span>
+                  <span className="text-[8px] font-mono-tech tracking-wider text-rose-400/80 mt-0.5">
+                    SPREAD
+                  </span>
+                </div>
+              </div>
+
+              {/* Spread Details */}
+              <div className="flex flex-col min-w-0 pr-1 tabular-nums">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[9px] font-mono-tech tracking-[0.18em] uppercase text-rose-400 font-bold">
+                    INFECTION SPREAD
+                  </span>
+                  {(hud.infectedCount ?? 0) >= (hud.infectedQuota ?? 8) ? (
+                    <span className="px-1.5 py-0.5 text-[8px] font-mono-tech bg-emerald-950/90 border border-emerald-500/80 text-emerald-300 font-bold tracking-widest animate-pulse">
+                      QUOTA FULFILLED
+                    </span>
+                  ) : (
+                    <span className="text-[9px] font-mono-tech text-rose-300/80">
+                      TIER {hud.pzChapterNumber ?? 1}/12
+                    </span>
+                  )}
+                </div>
+
+                <div className="text-sm font-display font-semibold text-zinc-100 flex items-baseline gap-1.5 mt-0.5">
+                  <span className="text-rose-300 font-mono-tech text-base font-bold">
+                    {hud.infectedCount ?? 0}
+                  </span>
+                  <span className="text-[11px] text-zinc-400 font-mono-tech">
+                    / {hud.infectedQuota ?? 8} HOSTS ASSIMILATED
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2 text-[10px] font-mono-tech text-zinc-300 mt-1">
+                  <span className="text-purple-300 font-medium truncate max-w-[125px]">
+                    {hud.pzTierTitle ?? 'INCUBATION'}
+                  </span>
+                  <span className="text-zinc-600">·</span>
+                  <span className="text-rose-300 font-semibold">
+                    ASSIM {hud.pzAssimilationPercent ?? 12}%
+                  </span>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <GeigerCounterWidget
+              hud={hud}
+              reducedMotion={settings.reducedMotion}
+              onToggleMute={onToggleGeigerMute}
+            />
+          )}
         </div>
 
         {/* Top-Center Transparent Compass & Tactical Alerts */}
@@ -787,6 +927,12 @@ export const GameHud: React.FC<Props> = ({
           </div>
         )}
 
+        {hud.isPatientZeroMode && hud.ambushReady && (
+          <div className="mt-1 px-2.5 py-0.5 bg-rose-950/90 border border-rose-500 text-[10px] font-mono-tech tracking-[0.18em] text-rose-200 font-bold whitespace-nowrap">
+            [LMB] AMBUSH LATCH READY · 2.4X
+          </div>
+        )}
+
         {hud.isReloading && (
           <div className="mt-3 w-28 bg-black/45 border border-zinc-500/40 p-0.5">
             <div
@@ -850,23 +996,45 @@ export const GameHud: React.FC<Props> = ({
             </button>
           )}
           <div className="hidden xl:flex items-center gap-2.5 text-[10px] font-mono-tech text-zinc-300/70 whitespace-nowrap">
-            <span>WASD</span>
-            <span>·</span>
-            <span>SHIFT SPRINT</span>
-            <span>·</span>
-            <span>C CROUCH</span>
-            <span>·</span>
-            <span>X CRAWL</span>
-            <span>·</span>
-            <span>SPACE VAULT</span>
-            <span>·</span>
-            <span>E INTERACT</span>
-            <span>·</span>
-            <span>R RELOAD</span>
-            <span>·</span>
-            <span>V MELEE</span>
-            <span>·</span>
-            <span>Q ABILITY</span>
+            {hud.isPatientZeroMode ? (
+              <>
+                <span>WASD</span>
+                <span>·</span>
+                <span>SHIFT SPRINT</span>
+                <span>·</span>
+                <span>C STEALTH</span>
+                <span>·</span>
+                <span>X CRAWL</span>
+                <span>·</span>
+                <span>LMB CLAWS</span>
+                <span>·</span>
+                <span>RMB SENSE+POUNCE</span>
+                <span>·</span>
+                <span>Q SPORE BURST</span>
+                <span>·</span>
+                <span>E CONSUME/ACT</span>
+              </>
+            ) : (
+              <>
+                <span>WASD</span>
+                <span>·</span>
+                <span>SHIFT SPRINT</span>
+                <span>·</span>
+                <span>C CROUCH</span>
+                <span>·</span>
+                <span>X CRAWL</span>
+                <span>·</span>
+                <span>SPACE VAULT</span>
+                <span>·</span>
+                <span>E INTERACT</span>
+                <span>·</span>
+                <span>R RELOAD</span>
+                <span>·</span>
+                <span>Y INSPECT</span>
+                <span>·</span>
+                <span>Q ABILITY</span>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -896,6 +1064,12 @@ export const GameHud: React.FC<Props> = ({
             </div>
           )}
 
+          <HeartbeatMonitor
+            hud={hud}
+            reducedMotion={settings.reducedMotion}
+            largeText={settings.largeHudText}
+          />
+
           <div className="w-56 sm:w-64 space-y-1.5 border-l-2 border-red-500/75 pl-3">
             {(hud.isVaulting || hud.isCrawling || hud.isCrouching || (hud.playerWear ?? 0) >= 0.2) && (
               <div className="flex items-center gap-2 text-[10px] font-mono-tech tracking-wider">
@@ -921,29 +1095,7 @@ export const GameHud: React.FC<Props> = ({
             )}
           <div className="flex items-center justify-between text-xs font-mono-tech">
             <span className="flex items-center gap-1.5 text-zinc-200">
-              <span ref={heartIconRef} className="inline-flex">
-                <HeartPulse
-                  className={`w-3.5 h-3.5 ${
-                    hud.heartbeatIntensity >= 0.65
-                      ? 'text-red-400'
-                      : hud.heartbeatIntensity >= 0.3
-                        ? 'text-amber-400'
-                        : 'text-red-400'
-                  }`}
-                />
-              </span>
               <span>HP</span>
-              <span
-                className={`text-[10px] ${
-                  hud.heartbeatIntensity >= 0.65
-                    ? 'text-red-400 font-semibold'
-                    : hud.heartbeatIntensity >= 0.28
-                      ? 'text-amber-300'
-                      : 'text-zinc-400'
-                }`}
-              >
-                {hud.heartbeatBpm} BPM
-              </span>
             </span>
             <span className="text-zinc-100 font-bold text-sm">
               {hud.health} <span className="text-zinc-400 font-normal text-xs">/ {hud.maxHealth}</span>
@@ -1031,47 +1183,83 @@ export const GameHud: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Bottom-Right Transparent Weapon & Ability */}
-        <div className="w-56 sm:w-64 space-y-1 text-right tabular-nums border-r-2 border-amber-400/70 pr-3">
-          {hud.turretActive && (
-            <div className="inline-block px-2 py-0.5 mb-0.5 bg-orange-950/80 border border-orange-500/80 text-[10px] font-mono-tech text-orange-200 font-semibold">
-              SENTRY TURRET · {(hud.turretRemaining ?? 0).toFixed(1)}s
+        {/* Bottom-Right Transparent Weapon / Predator Kit */}
+        {hud.isPatientZeroMode ? (
+          <div className="w-60 sm:w-72 space-y-1 text-right tabular-nums border-r-2 border-rose-500/80 pr-3">
+            <div className="text-[10px] font-mono-tech text-rose-300 tracking-wider">
+              {hud.pzTierTitle ? `EVOLUTION · ${hud.pzTierTitle}` : `STRAIN STAGE · ${(hud.mutationStage ?? 'EARLY_MUTATION').replace('_', ' ')}`}
             </div>
-          )}
-          <div className="text-[10px] font-mono-tech text-zinc-300 tracking-wider">
-            {weaponDef.category} · SLOT {hud.activeSlot + 1}
-          </div>
-          <div className="font-display text-sm font-semibold text-zinc-100 tracking-wide">
-            {weaponDef.name}
-          </div>
+            <div className="font-display text-sm font-semibold text-zinc-100 tracking-wide">
+              {hud.mutationStage === 'HUMAN'
+                ? 'DANIEL VANCE (PRE-BREACH TECH)'
+                : `TIER ${hud.pzChapterNumber ?? 1} SYMBIOTIC CLAWS`}
+            </div>
 
-          <div className="flex items-baseline justify-end gap-1.5 font-mono-tech">
-            <span className={`text-3xl font-bold leading-none ${activeWeapon.ammoInMag <= 4 ? 'text-red-400' : 'text-zinc-100'}`}>
-              {String(activeWeapon.ammoInMag).padStart(2, '0')}
-            </span>
-            <span className="text-sm text-zinc-300">/ {activeWeapon.reserveAmmo}</span>
-          </div>
+            <div className="flex items-baseline justify-end gap-2 font-mono-tech">
+              <span className="text-xs text-purple-300">SPORE BURST [Q]</span>
+              <span className="text-2xl font-bold leading-none text-rose-300">
+                {hud.sporeCharges ?? 0}
+              </span>
+              <span className="text-xs text-zinc-400">/ {hud.sporeMaxCharges ?? 1}</span>
+            </div>
 
-          <div className="flex items-center justify-end gap-3 pt-0.5 text-[10px] font-mono-tech">
-            <span className="text-zinc-300/80 truncate max-w-[115px]">
-              [{secondarySlot + 1}] {WEAPONS[secondaryWeapon.id].name}
-            </span>
-            <span className="flex items-center gap-1">
-              <Zap className="w-3 h-3 text-red-400" />
-              {hud.abilityActive ? (
-                <span className="text-amber-300">
-                  {charDef.ability.name} {hud.abilityActiveRemaining.toFixed(1)}s
+            <div className="flex items-center justify-end gap-3 pt-0.5 text-[10px] font-mono-tech">
+              <span className={hud.predatorSenseActive ? 'text-sky-300 font-semibold' : 'text-zinc-300'}>
+                [RMB] {hud.predatorSenseActive ? 'PREDATOR SENSE ACTIVE' : 'SENSE + POUNCE'}
+              </span>
+              {(hud.sporeCooldownRemaining ?? 0) > 0 && (
+                <span className="text-purple-300">
+                  RECHARGE {(hud.sporeCooldownRemaining ?? 0).toFixed(0)}s
                 </span>
-              ) : hud.abilityCooldownRemaining > 0 ? (
-                <span className="text-zinc-300">
-                  [Q] {hud.abilityCooldownRemaining.toFixed(0)}s
-                </span>
-              ) : (
-                <span className="text-red-300 font-semibold">[Q] {charDef.ability.name}</span>
               )}
-            </span>
+            </div>
+
+            <div className="text-[9px] font-mono-tech text-rose-400/90 pt-0.5">
+              ASSIMILATION {hud.pzAssimilationPercent ?? 12}% · {hud.alliedHordeCount ?? 0} ALLIED HORDE
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="w-56 sm:w-64 space-y-1 text-right tabular-nums border-r-2 border-amber-400/70 pr-3">
+            {hud.turretActive && (
+              <div className="inline-block px-2 py-0.5 mb-0.5 bg-orange-950/80 border border-orange-500/80 text-[10px] font-mono-tech text-orange-200 font-semibold">
+                SENTRY TURRET · {(hud.turretRemaining ?? 0).toFixed(1)}s
+              </div>
+            )}
+            <div className="text-[10px] font-mono-tech text-zinc-300 tracking-wider">
+              {weaponDef.category} · SLOT {hud.activeSlot + 1}
+            </div>
+            <div className="font-display text-sm font-semibold text-zinc-100 tracking-wide">
+              {weaponDef.name}
+            </div>
+
+            <div className="flex items-baseline justify-end gap-1.5 font-mono-tech">
+              <span className={`text-3xl font-bold leading-none ${activeWeapon.ammoInMag <= 4 ? 'text-red-400' : 'text-zinc-100'}`}>
+                {String(activeWeapon.ammoInMag).padStart(2, '0')}
+              </span>
+              <span className="text-sm text-zinc-300">/ {activeWeapon.reserveAmmo}</span>
+            </div>
+
+            <div className="flex items-center justify-end gap-3 pt-0.5 text-[10px] font-mono-tech">
+              <span className="text-zinc-300/80 truncate max-w-[115px]">
+                [{secondarySlot + 1}] {WEAPONS[secondaryWeapon.id].name}
+              </span>
+              <span className="flex items-center gap-1">
+                <Zap className="w-3 h-3 text-red-400" />
+                {hud.abilityActive ? (
+                  <span className="text-amber-300">
+                    {charDef.ability.name} {hud.abilityActiveRemaining.toFixed(1)}s
+                  </span>
+                ) : hud.abilityCooldownRemaining > 0 ? (
+                  <span className="text-zinc-300">
+                    [Q] {hud.abilityCooldownRemaining.toFixed(0)}s
+                  </span>
+                ) : (
+                  <span className="text-red-300 font-semibold">[Q] {charDef.ability.name}</span>
+                )}
+              </span>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Mobile Touch Controls Overlay */}

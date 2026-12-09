@@ -22,11 +22,29 @@ import {
   MISSIONS,
   PUZZLES,
   WEAPONS,
+  getMissionById,
   getUpgradedWeaponStats,
   loadCampaignState,
   normalizeCharacterId,
   saveCampaignState,
 } from './data';
+import { buildPatientZeroLevelWorld } from './levels/patientZeroLevels';
+import {
+  getChapterInfectionMetrics,
+  getPatientZeroChapterNumber,
+  isPatientZeroMissionId,
+} from './patientZeroData';
+import {
+  applyPostConversionAllyAppearance,
+  attachNpcMutationRig,
+  getNpcRoleLabel,
+  isNpcTransformableHumanType,
+  NpcMutationRig,
+  NpcTransformationPhase,
+  NpcTransformLifecycleRecord,
+  NpcTransformSource,
+  stepNpcMutationAnimation,
+} from './npcTransformation';
 import { pickOperativeQuip, QuipCategory, STORY_NPC_LINES } from './characterDialogue';
 import { VolumetricFireSystem } from './fireSystem';
 import { DynamicVolumetricFog } from './volumetricFog';
@@ -107,6 +125,15 @@ import {
   recordPlayerDeathCorpse,
   updateCorpseRecordProgress,
 } from './formerSystem';
+import {
+  createFullBodyPoseState,
+  createPlayerActionAnimState,
+  FullBodyPoseState,
+  PlayerActionAnimState,
+  triggerLandingSpring,
+  updateFirstPersonRigKinematics,
+  updateFullBodyKinematics,
+} from './playerAnimations';
 import {
   addEducationalWorldObjects,
   buildMissionOneWorld,
@@ -346,6 +373,10 @@ interface EnemyEntity {
   formerMuzzleTimer?: number;
   formerWeaponRecoil?: number;
   limpSide?: -1 | 1;
+  faction?: 'hostile_monster' | 'human_target' | 'infected_ally';
+  infectionProgress?: number;
+  pzTransformState?: NpcTransformationPhase;
+  pzMutationRig?: NpcMutationRig;
 }
 
 interface ActiveCorpseEntity {
@@ -370,6 +401,7 @@ interface RemotePlayerEntity {
   position: THREE.Vector3;
   yaw: number;
   walkPhase: number;
+  pose: FullBodyPoseState;
   lastTimestamp: number;
 }
 
@@ -441,6 +473,7 @@ const BOSS_TYPES: Set<EnemyType> = new Set([
   'helios_unit',
   'titan',
   'origin',
+  'human_commander',
 ]);
 
 const BOSS_DISPLAY_NAMES: Partial<Record<EnemyType, { name: string; subtitle: string }>> = {
@@ -454,6 +487,7 @@ const BOSS_DISPLAY_NAMES: Partial<Record<EnemyType, { name: string; subtitle: st
   origin: { name: 'THE ORIGIN', subtitle: 'FIRST SUBTERRANEAN CORE' },
   titanforged: { name: 'THE TITANFORGED', subtitle: 'BIOMECHANICAL SIEGE CONSTRUCT' },
   hollow_dweller: { name: 'THE HOLLOW DWELLER', subtitle: 'DETACHED PARASITIC CORE' },
+  human_commander: { name: 'PURGE COMMANDER', subtitle: 'HEAVILY ARMORED GARRISON LEADER' },
 };
 
 export class FirstPersonGameEngine {
@@ -533,6 +567,8 @@ export class FirstPersonGameEngine {
   private abilityAnimTimer = 0;
   private interactAnimTimer = 0;
   private deathAnimTimer = 0;
+  private animState: PlayerActionAnimState = createPlayerActionAnimState();
+  private localBodyPose: FullBodyPoseState = createFullBodyPoseState();
 
   // Stances, Vaulting, Knockdown, Wear & Directional Damage
   private isCrawling = false;
@@ -635,9 +671,11 @@ export class FirstPersonGameEngine {
   private bossWarningTimer = 0;
   private currentShadowSize = 512;
   private heartbeatPhase = 0;
-  private heartbeatBpm = 70;
+  private heartbeatBpm = 68;
   private heartbeatIntensity = 0;
   private heartbeatPulse = 0;
+  private heartbeatHealthStress = 0;
+  private heartbeatThreatStress = 0;
   private lastHeartbeatAt = 0;
   private nearestThreatDistance: number | null = null;
   private proximityThreatDetected = false;
@@ -724,6 +762,25 @@ export class FirstPersonGameEngine {
   private educationOpenId: string | null = null;
   private educationFrozen = false;
 
+  // Patient Zero (First Infected) Gameplay State
+  private isPatientZeroMode = false;
+  private pzMutationStage: 'HUMAN' | 'EARLY_MUTATION' | 'CARRIER' | 'APEX_HIVE' = 'CARRIER';
+  private pzExposed = true;
+  private pzInfectedCount = 0;
+  private pzInfectedQuota = 0;
+  private pzAlliedHordeCount = 0;
+  private pzSporeCharges = 1;
+  private pzSporeMaxCharges = 1;
+  private pzSporeRechargeTimer = 0;
+  private pzSporeRechargeTotal = 8.5;
+  private pzPredatorSenseTimer = 0;
+  private pzPounceCooldown = 0;
+  private pzStealthState: 'HIDDEN' | 'CAUTIOUS' | 'SPOTTED' | 'HUNTED' = 'HIDDEN';
+  private pzStealthVisibility = 0;
+  private pzAmbushReady = false;
+  private pzBossEliminated = false;
+  private pzNpcTransformations = new Map<string, NpcTransformLifecycleRecord>();
+
   // Destructible 7-Piece Armour System & 3rd-Person Body Rig
   private armourState!: ArmourSystemState;
   private armourFragments: ArmourFragmentBody[] = [];
@@ -760,13 +817,26 @@ export class FirstPersonGameEngine {
     const normCharId = normalizeCharacterId(characterId);
     this.container = container;
     this.characterId = normCharId;
+    this.godModeActive = normCharId === 'god';
     this.localPlayerIdentity = getLocalPlayerIdentity(normCharId);
     this.missionId = missionId;
     this.settings = { ...settings };
     this.audio = audio;
     this.callbacks = callbacks;
     this.campaign = campaignState ? { ...campaignState } : loadCampaignState();
-    this.missionDef = MISSIONS.find((m) => m.id === missionId) ?? MISSIONS[0];
+    this.missionDef = getMissionById(missionId) ?? MISSIONS[0];
+    this.isPatientZeroMode = isPatientZeroMissionId(missionId) || normCharId === 'patient_zero';
+    if (this.isPatientZeroMode) {
+      const ch = getPatientZeroChapterNumber(this.missionId);
+      const metrics = getChapterInfectionMetrics(ch);
+      this.pzInfectedQuota = this.missionDef.infectedQuota ?? (6 + Math.floor(ch * 0.75));
+      this.pzMutationStage = metrics.mutationStage;
+      this.pzExposed = missionId !== 'pz_01';
+      const sporeLvl = this.campaign.pzMutations?.sporeLevel ?? 0;
+      this.pzSporeMaxCharges = 1 + Math.floor((sporeLvl + 1) / 2);
+      this.pzSporeCharges = this.pzSporeMaxCharges;
+      this.pzSporeRechargeTotal = Math.max(4.5, 9.0 - sporeLvl * 1.4);
+    }
 
     const charDef = CHARACTERS[normCharId];
     this.maxHealth = charDef.stats.health;
@@ -960,6 +1030,51 @@ export class FirstPersonGameEngine {
     introMode: 'none' | 'cutscene_end' | 'cutscene_skip',
     restoreSave?: CheckpointSave | null
   ): void {
+    this.pzNpcTransformations.clear();
+    if (isPatientZeroMissionId(this.missionId)) {
+      this.world = buildPatientZeroLevelWorld(this.missionId, this.scene, this.textures);
+      if (this.world.spawnPosition) {
+        this.playerPos.copy(this.world.spawnPosition);
+      }
+      this.playerYaw = this.world.spawnYaw ?? 0;
+      if (this.missionId === 'pz_01') {
+        this.pzExposed = false;
+        this.pzMutationStage = 'HUMAN';
+        this.missionStage = 0;
+        this.objectiveTitle = 'INSPECT METEOR SAMPLE POD';
+        this.objectiveDetail =
+          'You are technician Daniel Vance. Walk to the glowing Meteor Canister in Bay A (0, -8) and press [E].';
+        this.objectiveTarget = { x: 0, z: -8 };
+        this.showRadio(
+          'SECTOR ZERO OVERSEER',
+          'Daniel, Bay A pressure is spiking red. Check the meteoric containment tube right ahead.'
+        );
+      } else {
+        this.pzExposed = true;
+        this.missionStage = 1;
+        this.objectiveTitle = `INFECT HOSTS (0 / ${this.pzInfectedQuota})`;
+        this.objectiveDetail =
+          'Hold [C] to Stealth Stalk, [LMB] Claw Strike / Ambush Latch, [Q] Spore Burst, [RMB] Predator Sense + Pounce.';
+        this.objectiveTarget = { x: 0, z: -28 };
+        this.subObjectiveProgress = `INFECTED: 0 / ${this.pzInfectedQuota}`;
+        this.showRadio(
+          'HIVE RESONANCE',
+          `${this.missionDef.title} — Turn living humans into your infected pack.`
+        );
+      }
+      addEducationalWorldObjects(this.missionId, this.scene, this.world);
+      this.radiationZones = [...(this.world.radiationZones ?? [])];
+      this.initObjectiveBeacons();
+      this.chapterIntro = {
+        number: this.missionDef.number,
+        title: this.missionDef.title,
+        region: this.missionDef.region,
+        subtitle: `PATIENT ZERO // TARGETS: ${this.missionDef.primaryMonster}`,
+        timer: 4.5,
+      };
+      return;
+    }
+
     switch (this.missionId) {
       case 'mission_crucible': {
         this.world = buildTitanforgedArenaWorld(this.scene, this.textures);
@@ -1374,6 +1489,11 @@ export class FirstPersonGameEngine {
       void_walker: { hp: 215, speed: 4.8, detect: 32, range: 16.0, dmg: 19 },
       origin: { hp: 1650, speed: 3.2, detect: 52, range: 26.0, dmg: 25 },
       the_former: { hp: 295, speed: 4.4, detect: 32, range: 22.0, dmg: 18 },
+      human_civilian: { hp: 55, speed: 4.5, detect: 16, range: 1.8, dmg: 4 },
+      human_scientist: { hp: 65, speed: 4.3, detect: 18, range: 1.8, dmg: 6 },
+      human_guard: { hp: 105, speed: 4.2, detect: 24, range: 18.0, dmg: 10 },
+      human_heavy: { hp: 190, speed: 3.4, detect: 24, range: 17.0, dmg: 14 },
+      human_commander: { hp: 460, speed: 4.0, detect: 28, range: 20.0, dmg: 17 },
     };
 
     this.world.enemySpawns.forEach((sp, idx) => {
@@ -1453,6 +1573,8 @@ export class FirstPersonGameEngine {
         tentacleState: createTentaclePhysicsState(refs),
         ai: createMonsterAIRuntime(groundedSpawnPos, isBoss),
         anim: createMonsterAnimState(),
+        faction: sp.type.startsWith('human_') ? 'human_target' : 'hostile_monster',
+        infectionProgress: 0,
       });
     });
   }
@@ -2479,7 +2601,7 @@ export class FirstPersonGameEngine {
   }
 
   public noclipActive = false;
-  public godModeActive = this.characterId === 'god';
+  public godModeActive = false;
 
   public toggleNoclip(): boolean {
     this.noclipActive = !this.noclipActive;
@@ -2547,6 +2669,7 @@ export class FirstPersonGameEngine {
     if (this.activePuzzleId) {
       this.solvePuzzle(this.activePuzzleId, true);
     }
+    this.completeCurrentMissionInCampaign();
     this.callbacks.onMissionComplete(
       this.missionDef.title,
       'Mission successfully bypassed via Admin Finisher protocol.',
@@ -2554,7 +2677,7 @@ export class FirstPersonGameEngine {
         missionId: this.missionDef.id,
         missionNumber: this.missionDef.number,
         missionTitle: this.missionDef.title,
-        enemiesDefeated: 42,
+        enemiesDefeated: this.isPatientZeroMode ? Math.max(this.pzInfectedCount, this.pzInfectedQuota) : 42,
         elapsedSeconds: Math.round(this.elapsedSeconds),
         salvageEarned: 25,
         docsFound: this.missionDef.docCount,
@@ -3032,6 +3155,7 @@ export class FirstPersonGameEngine {
     else if (e.code === 'KeyE') this.tryInteract();
     else if (e.code === 'KeyQ') this.activateAbility();
     else if (e.code === 'KeyH') this.useMedkit();
+    else if (e.code === 'KeyY') this.inspectWeapon();
     else if (e.code === 'KeyX') this.toggleCrawl();
     else if (e.code === 'KeyC') {
       this.isCrawling = false;
@@ -3075,6 +3199,9 @@ export class FirstPersonGameEngine {
       this.tryShoot();
     } else if (e.button === 2) {
       this.mouseDownRight = true;
+      if (this.isPatientZeroMode) {
+        this.triggerPredatorSenseAndPounce();
+      }
     } else if (e.button === 1) {
       this.performMelee();
     }
@@ -3223,15 +3350,31 @@ export class FirstPersonGameEngine {
     }
   }
 
-  private switchWeapon(slot: 0 | 1): void {
-    if (slot === this.activeSlot || this.isReloading) return;
-    this.activeSlot = slot;
-    this.switchAnimTimer = 0.28;
-    if (this.fpRigs) {
-      this.fpRigs[0].root.visible = !this.thirdPersonView && slot === 0;
-      this.fpRigs[1].root.visible = !this.thirdPersonView && slot === 1;
-      this.attachFlashlightToActiveRig(this.thirdPersonView);
+  private inspectWeapon(): void {
+    if (
+      this.isReloading ||
+      this.animState.switchTimer > 0 ||
+      this.animState.healTimer > 0 ||
+      this.animState.meleeTimer > 0 ||
+      this.mouseDownRight
+    ) {
+      return;
     }
+    this.animState.inspectTimer = this.animState.inspectDuration;
+    this.animState.idleSeconds = 0;
+    this.audio.playClick(false);
+  }
+
+  private switchWeapon(slot: 0 | 1): void {
+    if (this.isPatientZeroMode) return;
+    const targetActive = this.animState.pendingSlot ?? this.activeSlot;
+    if (slot === targetActive || this.isReloading) return;
+    this.animState.inspectTimer = 0;
+    this.animState.idleSeconds = 0;
+    this.animState.pendingSlot = slot;
+    this.animState.switchSwapped = false;
+    this.animState.switchTimer = this.animState.switchDuration;
+    this.switchAnimTimer = this.animState.switchDuration;
     this.audio.playClick(false);
     this.pushHud(true);
   }
@@ -3242,16 +3385,21 @@ export class FirstPersonGameEngine {
   }
 
   private startReload(): void {
+    if (this.isPatientZeroMode) return;
     const wState = this.weaponStates[this.activeSlot];
     const wDef = this.getActiveWeaponDef();
     if (this.isReloading || wState.ammoInMag >= wDef.magSize || wState.reserveAmmo <= 0) return;
     this.isReloading = true;
+    this.animState.inspectTimer = 0;
+    this.animState.idleSeconds = 0;
     const speedMult =
       (this.characterId === 'raven' || this.characterId === 'reaper') && this.abilityActive
         ? 0.6
         : 1.0;
     this.reloadDuration = wDef.reloadTime * speedMult;
     this.reloadTimer = this.reloadDuration;
+    this.animState.reloadDuration = this.reloadDuration;
+    this.animState.reloadTimer = this.reloadDuration;
     this.audio.playReload();
     this.pushHud(true);
   }
@@ -3293,7 +3441,10 @@ export class FirstPersonGameEngine {
     this.bodyCondition.legs = Math.min(100, Math.round(this.bodyCondition.legs + 38));
     this.playerWear = Math.max(0, this.playerWear - 0.28);
     this.updateSuitWearVisuals();
-    this.healAnimTimer = 0.58;
+    this.animState.inspectTimer = 0;
+    this.animState.idleSeconds = 0;
+    this.healAnimTimer = this.animState.healDuration;
+    this.animState.healTimer = this.animState.healDuration;
     this.audio.playMedicHeal();
     this.syncInventoryList();
     this.pushHud(true);
@@ -3305,8 +3456,15 @@ export class FirstPersonGameEngine {
   }
 
   private performMelee(): void {
+    if (this.isPatientZeroMode) {
+      this.performPredatorClawAttack();
+      return;
+    }
     if (this.meleeAnimTimer > 0 || this.isReloading) return;
-    this.meleeAnimTimer = 0.36;
+    this.animState.inspectTimer = 0;
+    this.animState.idleSeconds = 0;
+    this.meleeAnimTimer = this.animState.meleeDuration;
+    this.animState.meleeTimer = this.animState.meleeDuration;
     this.audio.playClick(false);
 
     this.camera.getWorldDirection(_dir);
@@ -3367,12 +3525,19 @@ export class FirstPersonGameEngine {
   }
 
   private activateAbility(): void {
+    if (this.isPatientZeroMode) {
+      this.activatePatientZeroSporeBurst();
+      return;
+    }
     if (this.abilityCooldownRemaining > 0 || this.abilityActive) return;
     const ab = CHARACTERS[this.characterId].ability;
     this.abilityActive = true;
     this.abilityActiveRemaining = ab.duration;
     this.abilityCooldownRemaining = ab.cooldown;
-    this.abilityAnimTimer = 0.48;
+    this.animState.inspectTimer = 0;
+    this.animState.idleSeconds = 0;
+    this.abilityAnimTimer = this.animState.abilityDuration;
+    this.animState.abilityTimer = this.animState.abilityDuration;
     this.triggerQuip('ability_use', 8);
 
     if (this.characterId === 'raven' || this.characterId === 'reaper') {
@@ -3468,8 +3633,567 @@ export class FirstPersonGameEngine {
     this.pushHud(true);
   }
 
+  private activatePatientZeroSporeBurst(): void {
+    if (!this.pzExposed) {
+      this.showRadio('HUMAN FORM', 'Inspect the Meteor Sample Canister (0, -8) [E] to unleash your spores.');
+      return;
+    }
+    if (this.pzSporeCharges <= 0) {
+      this.showRadio('SPORE SAC RECHARGING', `Spore pressure recovering (${Math.ceil(this.pzSporeRechargeTimer)}s).`);
+      return;
+    }
+    const sporeLvl = this.campaign.pzMutations?.sporeLevel ?? 0;
+    this.pzSporeCharges -= 1;
+    if (this.pzSporeRechargeTimer <= 0) {
+      this.pzSporeRechargeTimer = this.pzSporeRechargeTotal;
+    }
+    this.abilityAnimTimer = this.animState.abilityDuration;
+    this.animState.abilityTimer = this.animState.abilityDuration;
+    this.audio.playAbility('pulse');
+    this.shakeIntensity = Math.max(this.shakeIntensity, 0.032);
+
+    const ringGeo = new THREE.RingGeometry(0.45, 1.35, 32);
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: 0xe11d48,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.92,
+    });
+    if (this.pulseRingMesh) {
+      this.scene.remove(this.pulseRingMesh);
+      this.disposeObject3D(this.pulseRingMesh);
+    }
+    this.pulseRingMesh = new THREE.Mesh(ringGeo, ringMat);
+    this.pulseRingMesh.rotation.x = -Math.PI / 2;
+    this.pulseRingMesh.position.copy(this.playerPos).setY(this.playerPos.y + 0.35);
+    this.scene.add(this.pulseRingMesh);
+    this.pulseRingLife = 0.72;
+
+    const burstRadius = 6.8 + sporeLvl * 1.8;
+    const sporeDmg = 68 + sporeLvl * 26;
+    this.spawnImpactParticles(this.playerPos.clone().add(new THREE.Vector3(0, 1.2, 0)), 0xd946ef, 22);
+
+    // Open any nearby sealed quarantine doors via corrosive spore short-circuit
+    if (this.missionId === 'pz_01') {
+      this.openDynamicDoor('pz_quarantine_gate');
+    }
+
+    for (const enemy of this.enemies) {
+      if (!enemy.active || enemy.state === 'DEAD' || enemy.faction === 'infected_ally') continue;
+      const dist = enemy.position.distanceTo(this.playerPos);
+      if (dist <= burstRadius) {
+        enemy.stunTimer = Math.max(enemy.stunTimer, 2.2 + sporeLvl * 0.45);
+        enemy.state = 'STUNNED';
+        this.damageEnemy(
+          enemy,
+          sporeDmg,
+          'body',
+          enemy.position.clone().add(new THREE.Vector3(0, 1.25, 0))
+        );
+      }
+    }
+    for (const bar of this.world.destructibleBarricades) {
+      if (!bar.destroyed && bar.position.distanceTo(this.playerPos) <= burstRadius) {
+        this.damageDestructible(bar, 120);
+      }
+    }
+    this.pushHud(true);
+  }
+
+  private triggerPredatorSenseAndPounce(): void {
+    if (!this.pzExposed) return;
+    if (this.pzPounceCooldown > 0) return;
+    const clawLvl = this.campaign.pzMutations?.clawLevel ?? 0;
+    const stealthLvl = this.campaign.pzMutations?.stealthLevel ?? 0;
+    this.pzPredatorSenseTimer = 5.5 + stealthLvl * 1.2;
+    this.pzPounceCooldown = Math.max(2.2, 3.8 - clawLvl * 0.45);
+
+    this.camera.getWorldDirection(_dir);
+    const pounceForce = 11.5 + clawLvl * 1.8;
+    this.playerVel.x = _dir.x * pounceForce;
+    this.playerVel.z = _dir.z * pounceForce;
+    if (this.grounded) {
+      this.playerVel.y = 4.2;
+      this.grounded = false;
+    }
+    this.audio.playAbility('shadow');
+    this.shakeIntensity = Math.max(this.shakeIntensity, 0.018);
+    this.pushHud(true);
+  }
+
+  private performPredatorClawAttack(): void {
+    if (!this.pzExposed) {
+      this.showRadio(
+        'UNEXPOSED HUMAN FORM',
+        'Approach the Meteor Sample Canister in Bay A (0, -8) and press [E] first.'
+      );
+      return;
+    }
+    if (this.meleeAnimTimer > 0 || this.fireTimer > 0) return;
+
+    const clawLvl = this.campaign.pzMutations?.clawLevel ?? 0;
+    this.fireTimer = Math.max(0.28, 0.44 - clawLvl * 0.04);
+    this.meleeAnimTimer = this.animState.meleeDuration;
+    this.animState.meleeTimer = this.animState.meleeDuration;
+    this.animState.inspectTimer = 0;
+    this.animState.idleSeconds = 0;
+    this.audio.playHollowClawScrape(1.5, 0);
+
+    const reach = 3.25 + clawLvl * 0.48;
+    const baseClawDmg = 46 + clawLvl * 18;
+    this.camera.getWorldDirection(_dir);
+
+    let landedHit = false;
+    for (const enemy of this.enemies) {
+      if (!enemy.active || enemy.state === 'DEAD' || enemy.faction === 'infected_ally') continue;
+      _vec3A.copy(enemy.position).add(new THREE.Vector3(0, 1.15, 0)).sub(this.camera.position);
+      const dist = _vec3A.length();
+      if (dist <= reach && _vec3A.normalize().dot(_dir) > 0.35) {
+        const isStealthAmbush =
+          this.pzStealthState === 'HIDDEN' ||
+          this.pzStealthState === 'CAUTIOUS' ||
+          this.pzAmbushReady;
+        const dmg = isStealthAmbush ? Math.round(baseClawDmg * 2.4) : baseClawDmg;
+        this.damageEnemy(
+          enemy,
+          dmg,
+          isStealthAmbush ? 'head' : 'body',
+          enemy.position.clone().add(new THREE.Vector3(0, 1.25, 0))
+        );
+        enemy.stunTimer = Math.max(enemy.stunTimer, 0.9);
+        landedHit = true;
+      }
+    }
+
+    if (landedHit) {
+      this.shakeIntensity = Math.max(this.shakeIntensity, 0.022);
+    }
+
+    for (const bar of this.world.destructibleBarricades) {
+      if (!bar.destroyed && bar.position.distanceTo(this.playerPos) < reach) {
+        this.damageDestructible(bar, 85);
+      }
+    }
+  }
+
+  /**
+   * Public utility on FirstPersonGameEngine that initiates and tracks the Patient Zero
+   * transformation lifecycle on a living NPC (civilian, scientist, guard, or weakened heavy).
+   * Spawns procedural 3D mutation veins, spore sacs, claws, and bone-seizure convulsions
+   * before converting the NPC into an AI-controlled Infected Ally.
+   */
+  public beginNpcTransformation(
+    enemyOrId: EnemyEntity | string,
+    source: NpcTransformSource = 'interact'
+  ): boolean {
+    if (!this.isPatientZeroMode || !this.pzExposed) return false;
+
+    const enemy =
+      typeof enemyOrId === 'string'
+        ? this.enemies.find((e) => e.id === enemyOrId)
+        : enemyOrId;
+    if (!enemy || !enemy.active || enemy.state === 'DEAD') return false;
+    if (enemy.faction !== 'human_target' || enemy.isBoss) return false;
+    if (
+      enemy.pzTransformState &&
+      enemy.pzTransformState !== 'NONE' &&
+      enemy.pzTransformState !== 'CONVERTED'
+    ) {
+      return false;
+    }
+    if (this.pzNpcTransformations.has(enemy.id)) return false;
+
+    const rig = enemy.pzMutationRig ?? attachNpcMutationRig(enemy.refs);
+    enemy.pzMutationRig = rig;
+    rig.mistRing.visible = true;
+
+    const duration = source === 'interact' ? 2.15 : 1.75;
+    enemy.pzTransformState = 'INJECTING';
+    enemy.state = 'STUNNED';
+    enemy.stunTimer = duration + 0.3;
+    enemy.ai.currentSpeed = 0;
+    enemy.attackCooldown = duration + 0.5;
+    enemy.rangedCooldown = duration + 0.5;
+    enemy.health = Math.max(1, enemy.health);
+
+    const record: NpcTransformLifecycleRecord = {
+      enemyId: enemy.id,
+      phase: 'INJECTING',
+      source,
+      elapsed: 0,
+      duration,
+      seizureCueFired: false,
+      eruptCueFired: false,
+      rig,
+      seed: Math.random() * Math.PI * 2,
+    };
+    this.pzNpcTransformations.set(enemy.id, record);
+
+    const injectPoint = enemy.position.clone().add(new THREE.Vector3(0, 1.2, 0));
+    const dist = enemy.position.distanceTo(this.camera.position);
+    const dx = enemy.position.x - this.camera.position.x;
+    const dz = enemy.position.z - this.camera.position.z;
+    const pan = THREE.MathUtils.clamp(
+      (dx * Math.cos(this.playerYaw) - dz * Math.sin(this.playerYaw)) / (dist || 1),
+      -1,
+      1
+    );
+
+    if (source === 'interact') {
+      this.meleeAnimTimer = Math.max(this.meleeAnimTimer, 0.34);
+      this.animState.meleeTimer = Math.max(this.animState.meleeTimer, 0.34);
+      this.audio.playHollowClawScrape(Math.max(1.0, dist), pan);
+    }
+
+    this.audio.playZombieInfectionStinger();
+    this.spawnImpactParticles(injectPoint, 0xe11d48, 16);
+    this.spawnBloodSpray(injectPoint, enemy.position, false, 10);
+
+    const isStealth =
+      this.pzStealthState === 'HIDDEN' ||
+      this.pzStealthState === 'CAUTIOUS' ||
+      this.keys['ControlLeft'] ||
+      this.keys['KeyC'] ||
+      this.isCrawling;
+    this.soundBus.emit(
+      enemy.position.x,
+      enemy.position.y,
+      enemy.position.z,
+      isStealth ? 6.5 : 15,
+      'shriek',
+      this.elapsedSeconds,
+      enemy.id
+    );
+
+    const roleLabel = getNpcRoleLabel(enemy.type);
+    this.showRadio(
+      'SPORE INJECTION',
+      `Mutating ${roleLabel} host — cellular seizure underway before Hive conversion...`
+    );
+    this.pushHud(true);
+    return true;
+  }
+
+  /**
+   * Returns live lifecycle snapshots for all NPCs currently undergoing Patient Zero mutation.
+   */
+  public getActiveNpcTransformations(): ReadonlyArray<{
+    enemyId: string;
+    type: EnemyType;
+    phase: NpcTransformationPhase;
+    progress: number;
+  }> {
+    const out: Array<{
+      enemyId: string;
+      type: EnemyType;
+      phase: NpcTransformationPhase;
+      progress: number;
+    }> = [];
+    for (const [id, rec] of this.pzNpcTransformations.entries()) {
+      const enemy = this.enemies.find((e) => e.id === id);
+      if (!enemy) continue;
+      out.push({
+        enemyId: id,
+        type: enemy.type,
+        phase: rec.phase,
+        progress: THREE.MathUtils.clamp(rec.elapsed / Math.max(0.1, rec.duration), 0, 1),
+      });
+    }
+    return out;
+  }
+
+  private findClosestTransformableNpc(): EnemyEntity | null {
+    if (!this.isPatientZeroMode || !this.pzExposed || this.isDead) return null;
+    let best: EnemyEntity | null = null;
+    let bestScore = Infinity;
+    this.camera.updateMatrixWorld();
+    this.camera.getWorldDirection(_dir);
+
+    for (const e of this.enemies) {
+      if (!e.active || e.state === 'DEAD' || e.faction !== 'human_target' || e.isBoss) continue;
+      if (e.pzTransformState && e.pzTransformState !== 'NONE') continue;
+      if (!isNpcTransformableHumanType(e.type)) continue;
+      // Heavy armored purifiers must be stunned or weakened below 65% HP before direct latching
+      if (e.type === 'human_heavy' && e.stunTimer <= 0 && e.health > e.maxHealth * 0.65) {
+        continue;
+      }
+
+      const dist = e.position.distanceTo(this.playerPos);
+      if (dist > 3.45 || Math.abs(e.position.y - this.playerPos.y) > 1.9) continue;
+
+      _vec3A
+        .copy(e.position)
+        .add(new THREE.Vector3(0, 1.15, 0))
+        .sub(this.camera.position)
+        .normalize();
+      const dot = _vec3A.dot(_dir);
+      const minDot = dist < 1.9 ? 0.08 : 0.3;
+      if (dot > minDot) {
+        const score = dist / Math.max(0.25, dot);
+        if (score < bestScore) {
+          best = e;
+          bestScore = score;
+        }
+      }
+    }
+    return best;
+  }
+
+  private updateNpcTransformationLifecycle(simDt: number): void {
+    // Keep existing converted allies' bio-veins and spore sacs subtly pulsing
+    for (const enemy of this.enemies) {
+      if (
+        enemy.active &&
+        enemy.state !== 'DEAD' &&
+        enemy.faction === 'infected_ally' &&
+        enemy.pzMutationRig
+      ) {
+        applyPostConversionAllyAppearance(enemy.refs, enemy.pzMutationRig, this.elapsedSeconds);
+      }
+    }
+
+    if (this.pzNpcTransformations.size === 0) return;
+
+    const toFinalize: Array<{ enemy: EnemyEntity; record: NpcTransformLifecycleRecord }> = [];
+    for (const [enemyId, record] of this.pzNpcTransformations.entries()) {
+      const enemy = this.enemies.find((e) => e.id === enemyId);
+      if (!enemy || !enemy.active) {
+        record.rig.mistRing.visible = false;
+        this.pzNpcTransformations.delete(enemyId);
+        continue;
+      }
+
+      const step = stepNpcMutationAnimation(enemy.refs, record, this.elapsedSeconds, simDt);
+      enemy.pzTransformState = step.newPhase;
+
+      const dist = enemy.position.distanceTo(this.camera.position);
+      const dx = enemy.position.x - this.camera.position.x;
+      const dz = enemy.position.z - this.camera.position.z;
+      const pan = THREE.MathUtils.clamp(
+        (dx * Math.cos(this.playerYaw) - dz * Math.sin(this.playerYaw)) / (dist || 1),
+        -1,
+        1
+      );
+
+      if (step.newPhase === 'SEIZURE' && !record.seizureCueFired) {
+        record.seizureCueFired = true;
+        if (dist < 32) {
+          this.audio.playMonsterHorrorTexture('bone_crack', dist, pan, 0, enemy.position.y - this.playerPos.y);
+          this.audio.playMonsterHorrorTexture('wet_flesh', dist, pan, 0, enemy.position.y - this.playerPos.y);
+        }
+        this.spawnImpactParticles(enemy.position.clone().add(new THREE.Vector3(0, 1.3, 0)), 0xd946ef, 12);
+      }
+
+      if (step.newPhase === 'ERUPTING' && !record.eruptCueFired) {
+        record.eruptCueFired = true;
+        if (dist < 36) {
+          this.audio.playEnemyRoar(Math.min(12, Math.max(1.2, dist)), false, pan);
+        }
+        if (dist < 5.5) {
+          this.shakeIntensity = Math.max(this.shakeIntensity, 0.022);
+        }
+        const chestPos = enemy.position.clone().add(new THREE.Vector3(0, 1.25, 0));
+        this.spawnImpactParticles(chestPos, 0xf43f5e, 18);
+        this.spawnBloodSpray(chestPos, enemy.position, true, 12);
+      }
+
+      if (step.completed) {
+        toFinalize.push({ enemy, record });
+      }
+    }
+
+    for (const { enemy, record } of toFinalize) {
+      this.finalizeNpcAllyConversion(enemy, record);
+    }
+  }
+
+  private finalizeNpcAllyConversion(enemy: EnemyEntity, record: NpcTransformLifecycleRecord): void {
+    this.pzNpcTransformations.delete(enemy.id);
+    enemy.pzTransformState = 'CONVERTED';
+    applyPostConversionAllyAppearance(enemy.refs, record.rig, this.elapsedSeconds);
+
+    const hordeLvl = this.campaign.pzMutations?.hordeLevel ?? 0;
+    const hordeCap = 4 + hordeLvl * 2;
+    this.pzInfectedCount += 1;
+    this.enemiesDefeated += 1;
+    this.campaign.pzTotalInfected = (this.campaign.pzTotalInfected ?? 0) + 1;
+
+    // Biomass healing per converted human
+    const healGain = 14 + hordeLvl * 6;
+    this.health = Math.min(this.maxHealth, this.health + healGain);
+    this.bodyCondition.head = Math.min(100, this.bodyCondition.head + 15);
+    this.bodyCondition.torso = Math.min(100, this.bodyCondition.torso + 15);
+    this.bodyCondition.arms = Math.min(100, this.bodyCondition.arms + 15);
+    this.bodyCondition.legs = Math.min(100, this.bodyCondition.legs + 15);
+
+    const eruptPos = enemy.position.clone().add(new THREE.Vector3(0, 1.2, 0));
+    this.spawnImpactParticles(eruptPos, 0xe11d48, 20);
+    this.audio.playZombieInfectionStinger();
+
+    // Direct [E] interaction always converts the target into an ally (cycling the farthest ally if at cap)
+    let activeAllies = this.enemies.filter(
+      (e) => e.active && e.state !== 'DEAD' && e.faction === 'infected_ally'
+    );
+    if (record.source === 'interact' && activeAllies.length >= hordeCap) {
+      activeAllies.sort(
+        (a, b) =>
+          b.position.distanceToSquared(this.playerPos) - a.position.distanceToSquared(this.playerPos)
+      );
+      const retired = activeAllies[0];
+      if (retired) {
+        retired.state = 'DEAD';
+        retired.health = 0;
+      }
+      activeAllies = this.enemies.filter(
+        (e) => e.active && e.state !== 'DEAD' && e.faction === 'infected_ally'
+      );
+    }
+
+    if (activeAllies.length < hordeCap || record.source === 'interact') {
+      enemy.faction = 'infected_ally';
+      enemy.health = 115 + hordeLvl * 28;
+      enemy.maxHealth = enemy.health;
+      enemy.speed = 6.2;
+      enemy.state = 'CHASE';
+      enemy.stunTimer = 0.2;
+      enemy.attackCooldown = 0.3;
+      this.showRadio(
+        'HOST CONVERTED',
+        `${getNpcRoleLabel(enemy.type)} mutated into an Infected Ally fighting alongside you.`
+      );
+    } else {
+      enemy.state = 'DEAD';
+      enemy.health = 0;
+      this.campaign.pzBiomassCores = (this.campaign.pzBiomassCores ?? 0) + 1;
+    }
+
+    const idMap: Record<string, string> = {
+      human_civilian: 'inf_civilian_logistics',
+      human_scientist: 'inf_containment_scientist',
+      human_guard: 'inf_perimeter_guard',
+      human_heavy: 'inf_ares_heavy',
+      human_commander: 'inf_sector_commander',
+    };
+    const caseId = idMap[enemy.type];
+    if (caseId) {
+      if (!this.campaign.discoveredInfectionIds) {
+        this.campaign.discoveredInfectionIds = ['inf_daniel_vance'];
+      }
+      if (!this.campaign.discoveredInfectionIds.includes(caseId)) {
+        this.campaign.discoveredInfectionIds.push(caseId);
+      }
+    }
+
+    if (this.pzInfectedCount % 4 === 0) {
+      this.campaign.pzBiomassCores = (this.campaign.pzBiomassCores ?? 0) + 1;
+    }
+    this.syncCampaignToStorage();
+    this.checkPatientZeroProgression();
+    this.pushHud(true);
+  }
+
+  private convertOrKillPatientZeroTarget(enemy: EnemyEntity, hitPoint: THREE.Vector3): void {
+    const hordeLvl = this.campaign.pzMutations?.hordeLevel ?? 0;
+    const hordeCap = 4 + hordeLvl * 2;
+
+    // Route living non-boss humans through the full mutation animation lifecycle when horde has room
+    if (!enemy.isBoss && this.pzAlliedHordeCount < hordeCap && isNpcTransformableHumanType(enemy.type)) {
+      if (this.beginNpcTransformation(enemy, 'combat')) {
+        return;
+      }
+    }
+
+    this.pzInfectedCount += 1;
+    this.enemiesDefeated += 1;
+    this.campaign.pzTotalInfected = (this.campaign.pzTotalInfected ?? 0) + 1;
+
+    // Biomass healing per infected human
+    const healGain = 14 + hordeLvl * 6;
+    this.health = Math.min(this.maxHealth, this.health + healGain);
+    this.bodyCondition.head = Math.min(100, this.bodyCondition.head + 15);
+    this.bodyCondition.torso = Math.min(100, this.bodyCondition.torso + 15);
+    this.bodyCondition.arms = Math.min(100, this.bodyCondition.arms + 15);
+    this.bodyCondition.legs = Math.min(100, this.bodyCondition.legs + 15);
+
+    this.spawnImpactParticles(hitPoint, 0xe11d48, 18);
+    this.spawnBloodSpray(hitPoint, enemy.position, true, 14);
+    this.audio.playZombieInfectionStinger();
+
+    if (enemy.isBoss) {
+      this.pzBossEliminated = true;
+      enemy.state = 'DEAD';
+      this.audio.setBossMusic(false);
+      this.campaign.pzBiomassCores = (this.campaign.pzBiomassCores ?? 0) + 2;
+      this.showRadio(
+        'COMMANDER ASSIMILATED',
+        `${this.missionDef.bossName ?? 'Commander'} assimilated into the Hive (+2 Biomass Cores)!`
+      );
+    } else {
+      enemy.state = 'DEAD';
+      this.campaign.pzBiomassCores = (this.campaign.pzBiomassCores ?? 0) + 1;
+    }
+
+    const idMap: Record<string, string> = {
+      human_civilian: 'inf_civilian_logistics',
+      human_scientist: 'inf_containment_scientist',
+      human_guard: 'inf_perimeter_guard',
+      human_heavy: 'inf_ares_heavy',
+      human_commander: 'inf_sector_commander',
+    };
+    const caseId = idMap[enemy.type];
+    if (caseId) {
+      if (!this.campaign.discoveredInfectionIds) {
+        this.campaign.discoveredInfectionIds = ['inf_daniel_vance'];
+      }
+      if (!this.campaign.discoveredInfectionIds.includes(caseId)) {
+        this.campaign.discoveredInfectionIds.push(caseId);
+      }
+    }
+
+    if (this.pzInfectedCount % 4 === 0) {
+      this.campaign.pzBiomassCores = (this.campaign.pzBiomassCores ?? 0) + 1;
+    }
+    this.syncCampaignToStorage();
+    this.checkPatientZeroProgression();
+    this.pushHud(true);
+  }
+
+  private checkPatientZeroProgression(): void {
+    const quotaMet = this.pzInfectedCount >= this.pzInfectedQuota;
+    const bossDone = !this.missionDef.isBossMission || this.pzBossEliminated;
+    this.subObjectiveProgress = `INFECTED: ${this.pzInfectedCount} / ${this.pzInfectedQuota}`;
+    if (quotaMet && bossDone) {
+      this.missionStage = 2;
+      const exitObj = this.world.interactables.find((i) => i.kind === 'level_exit');
+      this.objectiveTitle =
+        this.missionDef.number === 12 ? 'INITIATE HIVE ASCENSION' : 'BREACH NEXT SECTOR';
+      this.objectiveDetail =
+        'Infection quota reached! Advance to the glowing extraction breach at the far end of the sector.';
+      if (exitObj) {
+        this.objectiveTarget = { x: exitObj.position.x, z: exitObj.position.z };
+      }
+      this.showRadio(
+        'SECTOR OVERRUN',
+        'Sector infected! Advance to the extraction breach [E] to progress.'
+      );
+    } else if (quotaMet && !bossDone) {
+      this.objectiveTitle = `ASSIMILATE ${this.missionDef.bossName ?? 'COMMANDER'}`;
+      this.objectiveDetail = 'Quota met—hunt down and assimilate the sector commander!';
+      const boss = this.enemies.find((e) => e.isBoss && e.state !== 'DEAD');
+      if (boss) this.objectiveTarget = { x: boss.position.x, z: boss.position.z };
+    } else {
+      this.objectiveTitle = `INFECT HOSTS (${this.pzInfectedCount} / ${this.pzInfectedQuota})`;
+    }
+  }
+
   private tryShoot(): void {
+    if (this.isPatientZeroMode) {
+      this.performPredatorClawAttack();
+      return;
+    }
     if (this.fireTimer > 0 || this.isReloading || this.switchAnimTimer > 0 || this.knockdownTimer > 0) return;
+    this.animState.inspectTimer = 0;
+    this.animState.idleSeconds = 0;
     const wState = this.weaponStates[this.activeSlot];
     const wDef = this.getActiveWeaponDef();
 
@@ -3685,6 +4409,13 @@ export class FirstPersonGameEngine {
     hitPoint: THREE.Vector3
   ): void {
     if (enemy.huskCollapsed) return;
+    if (
+      enemy.pzTransformState &&
+      enemy.pzTransformState !== 'NONE' &&
+      enemy.pzTransformState !== 'CONVERTED'
+    ) {
+      return;
+    }
 
     let mult = 1.0;
     let isCrit = false;
@@ -3875,6 +4606,10 @@ export class FirstPersonGameEngine {
     }
 
     if (enemy.health <= 0 && enemy.state !== 'DEAD') {
+      if (this.isPatientZeroMode && enemy.faction === 'human_target') {
+        this.convertOrKillPatientZeroTarget(enemy, hitPoint);
+        return;
+      }
       enemy.state = 'DEAD';
       if (enemy.type === 'the_former') {
         if (enemy.corpseId) {
@@ -4208,8 +4943,24 @@ export class FirstPersonGameEngine {
 
   private tryInteract(): void {
     const target = this.findClosestInteractable();
+    const npcTarget = this.findClosestTransformableNpc();
+    if (
+      npcTarget &&
+      (!target || npcTarget.position.distanceTo(this.playerPos) <= target.position.distanceTo(this.playerPos) + 0.35)
+    ) {
+      this.animState.inspectTimer = 0;
+      this.animState.idleSeconds = 0;
+      this.interactAnimTimer = this.animState.interactDuration;
+      this.animState.interactTimer = this.animState.interactDuration;
+      this.beginNpcTransformation(npcTarget, 'interact');
+      return;
+    }
+
     if (!target) return;
-    this.interactAnimTimer = 0.34;
+    this.animState.inspectTimer = 0;
+    this.animState.idleSeconds = 0;
+    this.interactAnimTimer = this.animState.interactDuration;
+    this.animState.interactTimer = this.animState.interactDuration;
     this.audio.playClick(true);
 
     if (target.kind === 'npc_ally' && target.npcId) {
@@ -4633,10 +5384,60 @@ export class FirstPersonGameEngine {
       return;
     }
 
+    if (target.kind === 'pz_sample_pod') {
+      target.consumed = true;
+      this.pzExposed = true;
+      this.pzMutationStage = 'EARLY_MUTATION';
+      this.missionStage = 1;
+      this.openDynamicDoor('pz_quarantine_gate');
+      this.audio.playZombieInfectionStinger();
+      this.audio.playEnemyRoar(3, false, 0);
+      this.shakeIntensity = Math.max(this.shakeIntensity, 0.048);
+      this.spawnImpactParticles(target.position.clone().add(new THREE.Vector3(0, 1.15, 0)), 0xe11d48, 28);
+      this.objectiveTitle = `INFECT HOSTS (0 / ${this.pzInfectedQuota})`;
+      this.objectiveDetail =
+        'Meteor specimen ruptured into your bloodstream! Press [LMB] Claw Strike, [Q] Spore Burst, [C] Stealth Ambush, [RMB] Predator Pounce.';
+      this.subObjectiveProgress = `INFECTED: 0 / ${this.pzInfectedQuota}`;
+      const firstHuman = this.enemies.find((e) => e.active && e.state !== 'DEAD' && e.faction === 'human_target');
+      this.objectiveTarget = firstHuman
+        ? { x: firstHuman.position.x, z: firstHuman.position.z }
+        : { x: 0, z: -28 };
+      this.showRadio(
+        'PATIENT ZERO // FIRST EXPOSURE',
+        'Containment glass shattered! Alien spores surging through your veins—break through Bay A!'
+      );
+      this.pushHud(true);
+      return;
+    }
+
+    if (target.kind === 'biomass_node') {
+      target.consumed = true;
+      target.mesh.visible = false;
+      this.health = Math.min(this.maxHealth, this.health + 40);
+      this.bodyCondition.head = 100;
+      this.bodyCondition.torso = 100;
+      this.bodyCondition.arms = 100;
+      this.bodyCondition.legs = 100;
+      this.pzSporeCharges = Math.min(this.pzSporeMaxCharges, this.pzSporeCharges + 1);
+      this.campaign.pzBiomassCores = (this.campaign.pzBiomassCores ?? 0) + 1;
+      this.salvageEarnedInLevel += 1;
+      this.audio.playMedicHeal();
+      this.spawnImpactParticles(target.position.clone().add(new THREE.Vector3(0, 0.9, 0)), 0xe11d48, 14);
+      this.showRadio('BIOMASS ABSORBED', '+40 HP, +1 Spore Charge, +1 Biomass Core.');
+      this.syncCampaignToStorage();
+      this.pushHud(true);
+      return;
+    }
+
     if (target.kind === 'level_exit') {
       const req = target.stageReq ?? 1;
       if (this.missionStage < req) {
-        this.showRadio('EXIT SEALED', 'Complete the current sector objective before descending.');
+        this.showRadio(
+          this.isPatientZeroMode ? 'BREACH SEALED' : 'EXIT SEALED',
+          this.isPatientZeroMode
+            ? 'Reach the infection quota and assimilate any sector commander before advancing.'
+            : 'Complete the current sector objective before descending.'
+        );
         return;
       }
       target.consumed = true;
@@ -4650,7 +5451,9 @@ export class FirstPersonGameEngine {
       const stats = this.buildChapterStats();
       this.callbacks.onMissionComplete(
         `${this.missionDef.title} CLEARED`,
-        `Operative ${CHARACTERS[this.characterId].callsign} secured the extraction route (+${this.missionDef.isBossMission ? 3 : 2} Bonus Salvage Cores).`,
+        this.isPatientZeroMode
+          ? `Patient Zero overran ${this.missionDef.title} (${this.pzInfectedCount} hosts infected, +${this.missionDef.isBossMission ? 3 : 2} Biomass Cores).`
+          : `Operative ${CHARACTERS[this.characterId].callsign} secured the extraction route (+${this.missionDef.isBossMission ? 3 : 2} Bonus Salvage Cores).`,
         stats
       );
       return;
@@ -4673,6 +5476,21 @@ export class FirstPersonGameEngine {
 
   private completeCurrentMissionInCampaign(): void {
     const bonus = this.missionDef.isBossMission ? 3 : 2;
+    if (this.isPatientZeroMode) {
+      this.campaign.pzBiomassCores = (this.campaign.pzBiomassCores ?? 0) + bonus;
+      this.salvageEarnedInLevel += bonus;
+      const completed = [...(this.campaign.pzCompletedMissionIds ?? [])];
+      if (!completed.includes(this.missionId)) {
+        completed.push(this.missionId);
+      }
+      this.campaign.pzCompletedMissionIds = completed;
+      const curUnlocked = this.campaign.pzUnlockedLevel ?? 1;
+      if (this.missionDef.number >= curUnlocked) {
+        this.campaign.pzUnlockedLevel = Math.min(12, this.missionDef.number + 1);
+      }
+      this.syncCampaignToStorage();
+      return;
+    }
     this.campaign.salvageCores += bonus;
     this.salvageEarnedInLevel += bonus;
     if (!this.campaign.completedMissionIds.includes(this.missionId)) {
@@ -5293,9 +6111,10 @@ export class FirstPersonGameEngine {
         this.grounded = true;
         this.playerVel.set(0, 0, 0);
         this.landDip = 0.06;
+        triggerLandingSpring(this.animState, this.localBodyPose, 6.0);
       }
-      this.updateFirstPersonRig(dt, 4.5, false);
-      this.updateLocalPlayerBodyRig(dt, 4.5, false, false);
+      this.updateFirstPersonRig(dt, 4.5, false, 0, false);
+      this.updateLocalPlayerBodyRig(dt, 4.5, false, false, 0);
       return;
     }
 
@@ -5304,6 +6123,14 @@ export class FirstPersonGameEngine {
     if (this.characterId === 'god' || this.godModeActive) {
       this.health = this.maxHealth;
       this.armor = this.maxArmor;
+    }
+
+    if (this.isPatientZeroMode && this.pzExposed && !this.isDead) {
+      const chNum = getPatientZeroChapterNumber(this.missionId);
+      const metrics = getChapterInfectionMetrics(chNum);
+      if (metrics.passiveBiomassRegen > 0 && this.health < this.maxHealth) {
+        this.health = Math.min(this.maxHealth, this.health + metrics.passiveBiomassRegen * dt);
+      }
     }
 
     let gravityScale = isNoclip ? 0 : 1.0;
@@ -5367,11 +6194,12 @@ export class FirstPersonGameEngine {
       this.stamina = Math.min(100, this.stamina + 16 * dt);
     }
 
+    const stealthBonus = this.isPatientZeroMode ? (this.campaign.pzMutations?.stealthLevel ?? 0) * 0.08 : 0;
     const baseSpeed = 4.2 + (charDef.stats.speed / 100) * 2.2;
     let targetSpeed = baseSpeed;
     if (this.knockdownTimer > 0) targetSpeed *= 0.22;
-    else if (this.isCrawling) targetSpeed *= 0.36;
-    else if (isCrouching) targetSpeed *= 0.58;
+    else if (this.isCrawling) targetSpeed *= 0.36 + stealthBonus * 0.5;
+    else if (isCrouching) targetSpeed *= (this.isPatientZeroMode ? 0.68 : 0.58) + stealthBonus;
     else if (isSprinting) targetSpeed *= 1.48;
     if (this.inWater) targetSpeed *= 0.72;
     if ((this.characterId === 'raven' || this.characterId === 'reaper') && this.abilityActive) {
@@ -5432,8 +6260,9 @@ export class FirstPersonGameEngine {
       this.playerPos.y += this.playerVel.y * dt;
       const floorY = this.groundHeightAt(this.playerPos.x, this.playerPos.z, this.playerPos.y);
       if (this.playerPos.y <= floorY) {
-        if (!this.grounded && this.playerVel.y < -4) {
-          this.landDip = 0.08;
+        if (!this.grounded && this.playerVel.y < -3.5) {
+          this.landDip = Math.min(0.14, Math.abs(this.playerVel.y) * 0.011);
+          triggerLandingSpring(this.animState, this.localBodyPose, Math.abs(this.playerVel.y));
           const pSurf = this.getSurfaceAt(this.playerPos.x, this.playerPos.z);
           this.audio.playFootstep(true, isCrouching || this.isCrawling);
           if (this.missionId === 'mission_03' && this.playerPos.z > -66 && this.playerPos.z < 18) {
@@ -5560,9 +6389,15 @@ export class FirstPersonGameEngine {
     }
     this.camera.rotation.set(this.playerPitch, this.playerYaw, this.hurtRoll + crouchTilt + kdRoll, 'YXZ');
 
-    // ADS FOV smooth damping
+    // ADS FOV smooth damping (or Predator Sense wide FOV in Patient Zero mode)
     const wDef = this.getActiveWeaponDef();
-    const targetFov = this.mouseDownRight ? wDef.adsFov : this.settings.fov;
+    const targetFov = this.isPatientZeroMode
+      ? this.pzPredatorSenseTimer > 0
+        ? this.settings.fov + 10
+        : this.settings.fov
+      : this.mouseDownRight
+        ? wDef.adsFov
+        : this.settings.fov;
     if (Math.abs(this.camera.fov - targetFov) > 0.05) {
       this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 14, dt);
       this.camera.updateProjectionMatrix();
@@ -5588,54 +6423,51 @@ export class FirstPersonGameEngine {
       }
     }
 
-    this.updateFirstPersonRig(dt, horizSpeed, isSprinting);
-    this.updateLocalPlayerBodyRig(dt, horizSpeed, isCrouching, isSprinting);
+    const strafeRightSpeed =
+      this.playerVel.x * Math.cos(this.playerYaw) - this.playerVel.z * Math.sin(this.playerYaw);
+    this.updateFirstPersonRig(dt, horizSpeed, isSprinting, strafeRightSpeed, isCrouching);
+    this.updateLocalPlayerBodyRig(dt, horizSpeed, isCrouching, isSprinting, strafeRightSpeed);
   }
 
   private animateCharacterBodyPose(
     group: THREE.Group,
+    pose: FullBodyPoseState,
+    dt: number,
     pos: THREE.Vector3,
     yaw: number,
     pitch: number,
     walkPhase: number,
     horizSpeed: number,
+    strafeRightSpeed: number,
+    grounded: boolean,
+    isSprinting: boolean,
     isCrouching: boolean,
-    isCrawling: boolean
+    isCrawling: boolean,
+    actions?: PlayerActionAnimState,
+    isReloading = false
   ): void {
-    group.position.copy(pos);
-    group.rotation.y = yaw + Math.PI;
-    const rig = group.userData.rig as FullBodyCharacterRig | undefined;
-    if (!rig) return;
-
-    if (isCrawling) {
-      group.rotation.x = -1.28;
-      group.position.y = pos.y + 0.24;
-    } else {
-      group.rotation.x = 0;
-    }
-
-    const strideAmp = Math.min(0.65, horizSpeed * 0.12);
-    const swing = Math.sin(walkPhase) * strideAmp;
-    const crouchHip = isCrouching && !isCrawling ? -0.35 : 0;
-
-    rig.leftLegGroup.rotation.x = swing + crouchHip;
-    rig.rightLegGroup.rotation.x = -swing + crouchHip;
-    rig.torsoGroup.position.y =
-      (isCrouching && !isCrawling ? 0.58 : 0.72) + Math.abs(Math.sin(walkPhase)) * strideAmp * 0.06;
-    rig.torsoGroup.rotation.x = isCrouching ? 0.18 : 0.04;
-    rig.headGroup.rotation.x = THREE.MathUtils.clamp(-pitch * 0.65, -0.55, 0.55);
-    rig.leftArmGroup.rotation.x = -0.15 - swing * 0.45;
-    rig.rightArmGroup.rotation.x = -0.15 + swing * 0.35;
-
-    // Phantom stealth shimmer on third-person/remote body
     const stealthActive =
       (this.characterId === 'phantom' || this.characterId === 'ghost') &&
       group === this.playerBodyRig &&
       this.abilityActive;
-    for (const sm of rig.stealthMaterials) {
-      sm.transparent = stealthActive;
-      sm.opacity = stealthActive ? 0.35 : 1.0;
-    }
+
+    updateFullBodyKinematics(group, pose, {
+      dt,
+      elapsed: this.elapsedSeconds,
+      pos,
+      yaw,
+      pitch,
+      walkPhase,
+      horizSpeed,
+      strafeRightSpeed,
+      grounded,
+      isSprinting,
+      isCrouching,
+      isCrawling,
+      stealthActive,
+      actions,
+      isReloading,
+    });
   }
 
   private spawnPieceBreakFragments(
@@ -5677,22 +6509,31 @@ export class FirstPersonGameEngine {
     dt: number,
     horizSpeed: number,
     isCrouching: boolean,
-    isSprinting: boolean
+    isSprinting: boolean,
+    strafeRightSpeed = 0
   ): void {
     if (!this.playerBodyRig) return;
     if (horizSpeed > 0.25) {
       this.bodyWalkPhase += dt * (isSprinting ? 11.5 : 7.5) * Math.min(1.5, horizSpeed / 4.2);
     }
+    this.animState.walkPhase = this.bodyWalkPhase;
     this.playerBodyRig.visible = this.thirdPersonView && !this.isDead;
     this.animateCharacterBodyPose(
       this.playerBodyRig,
+      this.localBodyPose,
+      dt,
       this.playerPos,
       this.playerYaw,
       this.playerPitch,
       this.bodyWalkPhase,
       horizSpeed,
+      strafeRightSpeed,
+      this.grounded,
+      isSprinting,
       isCrouching,
-      this.isCrawling
+      this.isCrawling,
+      this.animState,
+      this.isReloading
     );
 
     const rig = this.playerBodyRig.userData.rig as FullBodyCharacterRig | undefined;
@@ -5808,6 +6649,7 @@ export class FirstPersonGameEngine {
           position: new THREE.Vector3(snap.x, snap.y, snap.z),
           yaw: snap.yaw,
           walkPhase: 0,
+          pose: createFullBodyPoseState(),
           lastTimestamp: snap.timestamp,
         };
         this.remotePlayers.set(snap.playerId, rp);
@@ -5830,11 +6672,16 @@ export class FirstPersonGameEngine {
       rp.group.visible = !snap.isDead;
       this.animateCharacterBodyPose(
         rp.group,
+        rp.pose,
+        dt,
         rp.position,
         rp.yaw,
         snap.pitch,
         rp.walkPhase,
         movedSpeed,
+        0,
+        true,
+        snap.isSprinting,
         snap.isCrouching,
         snap.isCrawling
       );
@@ -5901,10 +6748,14 @@ export class FirstPersonGameEngine {
     }
   }
 
-  private updateFirstPersonRig(dt: number, horizSpeed: number, isSprinting: boolean): void {
+  private updateFirstPersonRig(
+    dt: number,
+    horizSpeed: number,
+    isSprinting: boolean,
+    strafeRightSpeed = 0,
+    isCrouching = false
+  ): void {
     if (!this.fpRigs) return;
-    const rig = this.fpRigs[this.activeSlot];
-    const piv = rig.weaponPivot;
 
     if (this.fireTimer > 0) this.fireTimer -= dt;
     if (this.mouseDownLeft && this.getActiveWeaponDef().automatic) {
@@ -5913,13 +6764,84 @@ export class FirstPersonGameEngine {
 
     if (this.isReloading) {
       this.reloadTimer -= dt;
-      if (this.reloadTimer <= 0) this.finishReload();
+      this.animState.reloadTimer = Math.max(0, this.reloadTimer);
+      if (this.reloadTimer <= 0) {
+        this.finishReload();
+        this.animState.reloadTimer = 0;
+      }
     }
-    if (this.switchAnimTimer > 0) this.switchAnimTimer = Math.max(0, this.switchAnimTimer - dt);
+
+    // Two-phase Holster -> Swap -> Draw progression
+    if (this.animState.switchTimer > 0) {
+      this.animState.switchTimer = Math.max(0, this.animState.switchTimer - dt);
+      this.switchAnimTimer = this.animState.switchTimer;
+      const switchProgress = 1 - this.animState.switchTimer / this.animState.switchDuration;
+      if (
+        this.animState.pendingSlot !== null &&
+        !this.animState.switchSwapped &&
+        switchProgress >= 0.45
+      ) {
+        this.activeSlot = this.animState.pendingSlot;
+        this.animState.switchSwapped = true;
+        const incoming = this.fpRigs[this.activeSlot];
+        incoming.weaponPivot.position.set(0.2, -0.54, -0.28);
+        incoming.weaponPivot.rotation.set(-0.78, 0, -0.22);
+        this.fpRigs[0].root.visible = !this.thirdPersonView && this.activeSlot === 0;
+        this.fpRigs[1].root.visible = !this.thirdPersonView && this.activeSlot === 1;
+        this.attachFlashlightToActiveRig(this.thirdPersonView);
+        this.audio.playClick(true);
+        this.pushHud(true);
+      }
+      if (this.animState.switchTimer <= 0) {
+        this.animState.pendingSlot = null;
+        this.animState.switchSwapped = false;
+      }
+    } else {
+      this.switchAnimTimer = 0;
+    }
+
     if (this.meleeAnimTimer > 0) this.meleeAnimTimer = Math.max(0, this.meleeAnimTimer - dt);
     if (this.healAnimTimer > 0) this.healAnimTimer = Math.max(0, this.healAnimTimer - dt);
     if (this.abilityAnimTimer > 0) this.abilityAnimTimer = Math.max(0, this.abilityAnimTimer - dt);
     if (this.interactAnimTimer > 0) this.interactAnimTimer = Math.max(0, this.interactAnimTimer - dt);
+    if (this.animState.inspectTimer > 0) {
+      this.animState.inspectTimer = Math.max(0, this.animState.inspectTimer - dt);
+    }
+
+    this.animState.meleeTimer = this.meleeAnimTimer;
+    this.animState.healTimer = this.healAnimTimer;
+    this.animState.abilityTimer = this.abilityAnimTimer;
+    this.animState.interactTimer = this.interactAnimTimer;
+
+    // Auto-trigger idle weapon inspection after ~4.2s standing calm, cancel on combat/sprint/ADS
+    const isCalmIdle =
+      horizSpeed < 0.25 &&
+      this.grounded &&
+      !this.mouseDownLeft &&
+      !this.mouseDownRight &&
+      !this.isReloading &&
+      this.animState.switchTimer <= 0 &&
+      this.animState.healTimer <= 0 &&
+      this.animState.meleeTimer <= 0 &&
+      this.animState.abilityTimer <= 0 &&
+      this.animState.interactTimer <= 0 &&
+      this.knockdownTimer <= 0 &&
+      !this.isCrawling;
+
+    if (isCalmIdle) {
+      this.animState.idleSeconds += dt;
+      if (this.animState.idleSeconds >= 4.2 && this.animState.inspectTimer <= 0) {
+        this.animState.inspectTimer = this.animState.inspectDuration;
+        this.animState.idleSeconds = -5.5;
+      }
+    } else {
+      this.animState.idleSeconds = 0;
+      if (this.mouseDownLeft || this.mouseDownRight || isSprinting) {
+        this.animState.inspectTimer = 0;
+      }
+    }
+
+    const rig = this.fpRigs[this.activeSlot];
 
     this.recoilOffset = THREE.MathUtils.damp(this.recoilOffset, 0, 16, dt);
 
@@ -5933,68 +6855,67 @@ export class FirstPersonGameEngine {
       rig.muzzleLight.intensity = 0;
     }
 
-    const lowHpFactor = this.health / Math.max(1, this.maxHealth) < 0.4 ? 1.9 : 1.0;
-    const breath = Math.sin(this.elapsedSeconds * (2.1 * lowHpFactor)) * (0.004 * lowHpFactor);
-    const swayX = Math.cos(this.stepDist * 1.55) * Math.min(0.018, horizSpeed * 0.0025);
-    const swayY = Math.abs(Math.sin(this.stepDist * 1.55)) * Math.min(0.018, horizSpeed * 0.0025);
-
-    const adsX = this.mouseDownRight && !this.isReloading ? 0.0 : 0.2;
-    const adsY = this.mouseDownRight && !this.isReloading ? -0.155 : -0.22;
-    const adsZ = this.mouseDownRight && !this.isReloading ? -0.24 : -0.28;
-
-    const reloadDip = this.isReloading ? Math.sin((this.reloadTimer / this.reloadDuration) * Math.PI) * 0.14 : 0;
-    const switchDip = this.switchAnimTimer > 0 ? Math.sin((this.switchAnimTimer / 0.28) * Math.PI) * 0.2 : 0;
-    const meleeThrust = this.meleeAnimTimer > 0 ? Math.sin((this.meleeAnimTimer / 0.36) * Math.PI) * 0.28 : 0;
-    const interactReach = this.interactAnimTimer > 0 ? Math.sin((this.interactAnimTimer / 0.34) * Math.PI) * 0.14 : 0;
-    const kdDip = this.knockdownTimer > 0 ? Math.sin((this.knockdownTimer / 0.72) * Math.PI) * 0.26 : 0;
-    const crawlDrop = this.isCrawling ? 0.045 : 0;
-    const sprintRot = isSprinting && !this.mouseDownRight ? 0.32 : 0;
-
-    piv.position.x = THREE.MathUtils.damp(piv.position.x, adsX + swayX, 16, dt);
-    piv.position.y = THREE.MathUtils.damp(
-      piv.position.y,
-      adsY + breath - swayY - reloadDip - switchDip - this.healAnimTimer * 0.15 - kdDip - crawlDrop,
-      16,
-      dt
-    );
-    piv.position.z = THREE.MathUtils.damp(
-      piv.position.z,
-      adsZ + this.recoilOffset - meleeThrust - interactReach,
-      18,
-      dt
-    );
-
-    piv.rotation.x = THREE.MathUtils.damp(
-      piv.rotation.x,
-      this.recoilOffset * 1.4 -
-        (this.isReloading ? 0.35 : 0) +
-        (this.abilityAnimTimer > 0 ? 0.3 : 0) -
-        (this.interactAnimTimer > 0 ? 0.22 : 0) -
-        kdDip * 1.2,
-      16,
-      dt
-    );
-    piv.rotation.y = THREE.MathUtils.damp(piv.rotation.y, sprintRot + (this.meleeAnimTimer > 0 ? 0.6 : 0), 14, dt);
-
-    rig.magazine.position.y = this.isReloading ? -0.22 : -0.1;
-
-    // Left arm interact reach animation + Phantom phase shimmer
-    rig.leftArm.position.z = THREE.MathUtils.damp(
-      rig.leftArm.position.z,
-      this.interactAnimTimer > 0 ? -0.28 : -0.12,
-      18,
-      dt
-    );
-    if (rig.accentMat) {
-      if (this.characterId === 'phantom' && this.abilityActive) {
-        rig.accentMat.emissiveIntensity = 2.6 + Math.sin(this.elapsedSeconds * 16) * 0.6;
-      } else {
-        rig.accentMat.emissiveIntensity = 1.4;
-      }
+    const pzCh = this.isPatientZeroMode ? getPatientZeroChapterNumber(this.missionId) : 1;
+    const pzMetrics = this.isPatientZeroMode ? getChapterInfectionMetrics(pzCh) : null;
+    const isHumanPz = this.isPatientZeroMode && (!this.pzExposed || this.pzMutationStage === 'HUMAN');
+    if (rig.pzMeta && pzMetrics) {
+      const showSleeve = isHumanPz || pzCh <= 3;
+      rig.pzMeta.humanSleeveMeshes.forEach((m) => {
+        m.visible = showSleeve;
+        if (pzCh > 1) {
+          m.scale.set(1.0 - (pzCh - 1) * 0.04, 1.0, 1.0 - (pzCh - 1) * 0.04);
+        }
+      });
+      rig.pzMeta.chitinMeshes.forEach((m) => {
+        m.visible = !isHumanPz;
+        m.scale.setScalar(pzMetrics.chitinCoverage);
+      });
+      rig.pzMeta.clawsL.forEach((m) => {
+        m.visible = !isHumanPz;
+        m.scale.set(1.0 + pzMetrics.clawScale * 0.15, pzMetrics.clawScale, 1.0 + pzMetrics.clawScale * 0.15);
+      });
+      rig.pzMeta.clawsR.forEach((m) => {
+        m.visible = !isHumanPz;
+        m.scale.set(1.0 + pzMetrics.clawScale * 0.15, pzMetrics.clawScale, 1.0 + pzMetrics.clawScale * 0.15);
+      });
+      rig.pzMeta.veinMeshes.forEach((m) => {
+        m.visible = !isHumanPz;
+      });
+      const pulseGlow = (1.45 + Math.sin(this.elapsedSeconds * 5.2) * 0.45 + (this.pzAmbushReady ? 0.9 : 0)) * pzMetrics.veinIntensity;
+      rig.pzMeta.veinMat.emissiveIntensity = isHumanPz ? 0 : pulseGlow;
+      const sacScale = 0.7 + pzMetrics.clawScale * 0.35;
+      rig.pzMeta.sporeSacL.visible = !isHumanPz && this.pzSporeCharges > 0;
+      rig.pzMeta.sporeSacR.visible = !isHumanPz && this.pzSporeCharges > 0;
+      rig.pzMeta.sporeSacL.scale.setScalar(sacScale);
+      rig.pzMeta.sporeSacR.scale.setScalar(sacScale);
+      rig.pzMeta.sporeSacMat.emissiveIntensity =
+        this.pzSporeCharges > 0 ? (1.2 + Math.sin(this.elapsedSeconds * 6) * 0.45) * pzMetrics.veinIntensity : 0.15;
     }
 
+    updateFirstPersonRigKinematics(rig, this.animState, {
+      dt,
+      elapsed: this.elapsedSeconds,
+      horizSpeed,
+      strafeRightSpeed,
+      verticalVel: this.playerVel.y,
+      grounded: this.grounded,
+      isSprinting,
+      isCrouching,
+      isCrawling: this.isCrawling,
+      isAds: !this.isPatientZeroMode && this.mouseDownRight,
+      isReloading: this.isReloading,
+      recoilOffset: this.recoilOffset,
+      knockdownTimer: this.knockdownTimer,
+      lowHpRatio: this.health / Math.max(1, this.maxHealth),
+      reducedMotion: this.settings.reducedMotion,
+      isPhantomCloaked:
+        (this.characterId === 'phantom' && this.abilityActive) ||
+        (this.isPatientZeroMode && isCrouching && this.pzStealthState === 'HIDDEN'),
+    });
+
     const wDef = this.getActiveWeaponDef();
-    const sniperAds = wDef.id === 'sniper_rifle' && this.mouseDownRight && !this.isReloading;
+    const sniperAds =
+      !this.isPatientZeroMode && wDef.id === 'sniper_rifle' && this.mouseDownRight && !this.isReloading;
     rig.root.visible = !sniperAds && !this.thirdPersonView;
     const forceCamLight = sniperAds || this.thirdPersonView;
     if (forceCamLight && !this.flashlightAttachedToCam) {
@@ -6126,8 +7047,39 @@ export class FirstPersonGameEngine {
       gl.color.copy(this.tmpCrimsonColor).lerp(this.tmpEmberColor, colorMix);
     }
 
+    this.updateNpcTransformationLifecycle(simDt);
+
+    let alliedHordeCount = 0;
+    let anyAlertOnPlayer = false;
+    let maxGuardSuspicion = 0;
+    let nearAmbushVictim = false;
+    const pzStealthLvl = this.campaign.pzMutations?.stealthLevel ?? 0;
+    const pzHordeLvl = this.campaign.pzMutations?.hordeLevel ?? 0;
+
     for (const enemy of this.enemies) {
       if (!enemy.active) continue;
+      if (enemy.state !== 'DEAD' && enemy.faction === 'infected_ally') {
+        alliedHordeCount += 1;
+      }
+
+      if (
+        enemy.pzTransformState &&
+        enemy.pzTransformState !== 'NONE' &&
+        enemy.pzTransformState !== 'CONVERTED'
+      ) {
+        const txFloor = sampleFloorHeight(
+          this.world.ramps,
+          enemy.position.x,
+          enemy.position.z,
+          enemy.position.y,
+          0.55
+        );
+        const targetY = txFloor.ramp ? txFloor.y : 0;
+        enemy.position.y = THREE.MathUtils.damp(enemy.position.y, targetY, 14, simDt);
+        enemy.refs.group.position.copy(enemy.position);
+        enemy.refs.group.rotation.y = enemy.yaw;
+        continue;
+      }
 
       if (enemy.hurtTwitchTimer > 0) enemy.hurtTwitchTimer = Math.max(0, enemy.hurtTwitchTimer - simDt);
       if (enemy.vocalTimer > 0) enemy.vocalTimer = Math.max(0, enemy.vocalTimer - simDt);
@@ -6382,35 +7334,178 @@ export class FirstPersonGameEngine {
         enemy.stunTimer = Math.max(0, enemy.stunTimer - simDt);
       }
 
-      const targetPos = this.droneMesh ? this.droneMesh.position : this.playerPos;
+      // INFECTED ALLY AI (Converted humans fighting alongside Patient Zero)
+      if (enemy.faction === 'infected_ally') {
+        if (enemy.stunTimer > 0) enemy.stunTimer = Math.max(0, enemy.stunTimer - simDt);
+        let nearestHuman: EnemyEntity | null = null;
+        let nearestHumanSq = Infinity;
+        for (const cand of this.enemies) {
+          if (
+            !cand.active ||
+            cand.state === 'DEAD' ||
+            cand.faction !== 'human_target' ||
+            (cand.pzTransformState &&
+              cand.pzTransformState !== 'NONE' &&
+              cand.pzTransformState !== 'CONVERTED')
+          ) {
+            continue;
+          }
+          const dSq = enemy.position.distanceToSquared(cand.position);
+          if (dSq < nearestHumanSq) {
+            nearestHumanSq = dSq;
+            nearestHuman = cand;
+          }
+        }
+        const allyGoal = nearestHuman ? nearestHuman.position : this.playerPos;
+        const distGoal = enemy.position.distanceTo(allyGoal);
+        const allyStop = nearestHuman ? 1.85 : 5.2;
+        const prevAX = enemy.position.x;
+        const prevAZ = enemy.position.z;
+        let allySpeed = 0;
+
+        if (enemy.stunTimer <= 0 && distGoal > allyStop) {
+          const desired = profile.runSpeed * (1 + pzHordeLvl * 0.08);
+          const hasDir = computeSteeredDirection(
+            enemy.position,
+            allyGoal,
+            enemy.ai,
+            this.navGrid,
+            true,
+            _vec3B,
+            false
+          );
+          if (hasDir) {
+            const targetYaw = Math.atan2(_vec3B.x, _vec3B.z);
+            let diff = targetYaw - enemy.yaw;
+            while (diff > Math.PI) diff -= Math.PI * 2;
+            while (diff < -Math.PI) diff += Math.PI * 2;
+            enemy.yaw += diff * Math.min(1, simDt * profile.turnRate);
+            allySpeed = THREE.MathUtils.damp(enemy.ai.currentSpeed, desired, profile.accel, simDt);
+            enemy.ai.currentSpeed = allySpeed;
+            this.moveEnemyWithCollision(enemy, _vec3B.x, _vec3B.z, allySpeed * simDt);
+          }
+        } else {
+          enemy.ai.currentSpeed = THREE.MathUtils.damp(enemy.ai.currentSpeed, 0, profile.decel, simDt);
+        }
+
+        if (nearestHuman && distGoal <= 2.35 && enemy.attackCooldown <= 0) {
+          _vec3B.copy(nearestHuman.position).sub(enemy.position);
+          enemy.yaw = Math.atan2(_vec3B.x, _vec3B.z);
+          triggerMonsterAttack(enemy.anim, 'claw', 'medium');
+          enemy.attackCooldown = 1.05;
+          const allyDmg = 26 + pzHordeLvl * 9;
+          this.damageEnemy(
+            nearestHuman,
+            allyDmg,
+            'body',
+            nearestHuman.position.clone().add(new THREE.Vector3(0, 1.15, 0))
+          );
+        }
+
+        const allyFloor = sampleFloorHeight(
+          this.world.ramps,
+          enemy.position.x,
+          enemy.position.z,
+          enemy.position.y,
+          0.62
+        );
+        const allyFloorY = allyFloor.ramp ? allyFloor.y : 0;
+        if (enemy.position.y > allyFloorY + 0.04) {
+          enemy.vy = Math.max(-24, enemy.vy - 20 * simDt);
+          enemy.position.y = Math.max(allyFloorY, enemy.position.y + enemy.vy * simDt);
+          enemy.grounded = enemy.position.y <= allyFloorY + 0.03;
+        } else {
+          enemy.position.y = THREE.MathUtils.damp(enemy.position.y, allyFloorY, 14, simDt);
+          enemy.vy = 0;
+          enemy.grounded = true;
+        }
+
+        const allyMoved = Math.hypot(enemy.position.x - prevAX, enemy.position.z - prevAZ);
+        enemy.refs.group.position.copy(enemy.position);
+        enemy.refs.group.rotation.y = enemy.yaw;
+        updateMonsterAnimations(enemy.refs, enemy.anim, {
+          dt: simDt,
+          time: this.elapsedSeconds,
+          type: enemy.type,
+          aiState: allyMoved > 0.01 ? 'CHASE' : 'PATROL',
+          position: enemy.position,
+          yaw: enemy.yaw,
+          actualHorizMoved: allyMoved,
+          turnRate: 0,
+          targetPos: allyGoal,
+          healthRatio: enemy.health / Math.max(1, enemy.maxHealth),
+          legDamaged: false,
+          isScreaming: false,
+          isVocalizing: false,
+          distToCam,
+          bossPhase: 1,
+          slopePitch: 0,
+          onStairs: allyFloor.onStairs,
+          onEscalator: allyFloor.onEscalator,
+          escalatorSpeed: allyFloor.escalatorSpeed,
+          verticalVel: enemy.vy,
+          grounded: enemy.grounded,
+        });
+        continue;
+      }
+
+      // In Patient Zero mode, armed defenders target nearest threat (Player or converted Infected Ally)
+      let targetAllyEntity: EnemyEntity | null = null;
+      let targetPos = this.droneMesh ? this.droneMesh.position : this.playerPos;
+      if (this.isPatientZeroMode && enemy.faction === 'human_target') {
+        let bestSq = this.pzExposed ? enemy.position.distanceToSquared(this.playerPos) : Infinity;
+        for (const cand of this.enemies) {
+          if (!cand.active || cand.state === 'DEAD' || cand.faction !== 'infected_ally') continue;
+          const dSq = enemy.position.distanceToSquared(cand.position);
+          if (dSq < bestSq) {
+            bestSq = dSq;
+            targetAllyEntity = cand;
+          }
+        }
+        if (targetAllyEntity) {
+          targetPos = targetAllyEntity.position;
+        }
+      }
+
       const distToTarget = enemy.position.distanceTo(targetPos);
       const healthRatio = enemy.health / Math.max(1, enemy.maxHealth);
 
       const alreadyAlert =
         enemy.state === 'CHASE' || enemy.state === 'ATTACK' || enemy.state === 'BOSS_INTRO';
-      const losVisible = evaluateMonsterVision(
-        enemy.position,
-        enemy.yaw,
-        targetPos,
-        profile,
-        this.world.colliders,
-        isPlayerCrouching,
-        isFlashlightOn,
-        ghostStealth,
-        playerMovingFast,
-        alreadyAlert
-      );
-
-      const heardEvent = !ghostStealth
-        ? this.soundBus.findBestHeardEvent(
-            enemy.position.x,
-            enemy.position.z,
-            profile.hearingMult,
+      const pzHiddenByStealth =
+        this.isPatientZeroMode &&
+        enemy.faction === 'human_target' &&
+        !targetAllyEntity &&
+        (!this.pzExposed ||
+          (!alreadyAlert &&
+            (isPlayerCrouching || this.isCrawling) &&
+            distToTarget > Math.max(4.5, 12.5 - pzStealthLvl * 3.0)));
+      const losVisible = pzHiddenByStealth
+        ? false
+        : evaluateMonsterVision(
+            enemy.position,
+            enemy.yaw,
+            targetPos,
+            profile,
             this.world.colliders,
-            enemy.id,
-            enemy.position.y
-          )
-        : null;
+            isPlayerCrouching,
+            isFlashlightOn,
+            ghostStealth,
+            playerMovingFast,
+            alreadyAlert
+          );
+
+      const heardEvent =
+        ghostStealth || (this.isPatientZeroMode && !this.pzExposed)
+          ? null
+          : this.soundBus.findBestHeardEvent(
+              enemy.position.x,
+              enemy.position.z,
+              profile.hearingMult,
+              this.world.colliders,
+              enemy.id,
+              enemy.position.y
+            );
 
       const aiDecision = determineDesiredAIState({
         currentState: enemy.state,
@@ -6435,6 +7530,18 @@ export class FirstPersonGameEngine {
 
       if (wasStunned && enemy.stunTimer <= 0 && enemy.state === 'STUNNED') {
         enemy.state = 'CHASE';
+      }
+
+      if (this.isPatientZeroMode && enemy.faction === 'human_target') {
+        if (!targetAllyEntity && (enemy.state === 'CHASE' || enemy.state === 'ATTACK')) {
+          anyAlertOnPlayer = true;
+          maxGuardSuspicion = 100;
+        } else if (enemy.state === 'SEARCH' && distToCam < 24) {
+          maxGuardSuspicion = Math.max(maxGuardSuspicion, 55);
+        }
+        if (!alreadyAlert && enemy.position.distanceTo(this.playerPos) < 4.5) {
+          nearAmbushVictim = true;
+        }
       }
 
       const occludedWalls =
@@ -6877,6 +7984,13 @@ export class FirstPersonGameEngine {
             enemy.rangedCooldown = enemy.bossPhase >= 2 ? 1.55 : 2.1;
             this.fireEnemyProjectile(enemy, targetPos);
           }
+        } else if (enemy.type === 'human_civilian' || enemy.type === 'human_scientist') {
+          // Non-combatant staff panic-flee away from the infected threat
+          _vec3A.copy(enemy.position).sub(targetPos).setY(0);
+          if (_vec3A.lengthSq() > 0.001) _vec3A.normalize();
+          else _vec3A.set(Math.sin(enemy.yaw), 0, Math.cos(enemy.yaw));
+          moveGoal = _vec3C.copy(enemy.position).addScaledVector(_vec3A, 8.5);
+          desiredSpeed = profile.runSpeed * 1.12 * speedScale;
         } else if (profile.hasRanged && distToTarget >= profile.rangedMinDist) {
           if (enemy.rangedCooldown <= 0) {
             enemy.rangedCooldown = enemy.isBoss ? (enemy.bossPhase >= 2 ? 1.25 : 1.75) : 1.95;
@@ -6919,6 +8033,18 @@ export class FirstPersonGameEngine {
                   : 0.55);
           }
         }
+      }
+
+      if (
+        (enemy.type === 'human_civilian' || enemy.type === 'human_scientist') &&
+        enemy.state === 'CHASE' &&
+        this.pzExposed
+      ) {
+        _vec3A.copy(enemy.position).sub(targetPos).setY(0);
+        if (_vec3A.lengthSq() > 0.001) _vec3A.normalize();
+        else _vec3A.set(Math.sin(enemy.yaw), 0, Math.cos(enemy.yaw));
+        moveGoal = _vec3C.copy(enemy.position).addScaledVector(_vec3A, 8.5);
+        desiredSpeed = profile.runSpeed * 1.15 * speedScale;
       }
 
       const prevX = enemy.position.x;
@@ -7239,6 +8365,18 @@ export class FirstPersonGameEngine {
         },
         onAttackHit: (kind, dmgMult, reachBonus) => {
           if (enemy.state === 'DEAD' || enemy.health <= 0) return;
+          if (targetAllyEntity && targetAllyEntity.state !== 'DEAD') {
+            const dAlly = enemy.position.distanceTo(targetAllyEntity.position);
+            if (dAlly <= enemy.attackRange + reachBonus) {
+              targetAllyEntity.health -= Math.round(enemy.damage * dmgMult);
+              targetAllyEntity.hitFlashTimer = 0.14;
+              if (targetAllyEntity.health <= 0) {
+                targetAllyEntity.state = 'DEAD';
+                targetAllyEntity.faction = 'hostile_monster';
+              }
+            }
+            return;
+          }
           const curDist = enemy.position.distanceTo(targetPos);
           const dxA = targetPos.x - enemy.position.x;
           const dzA = targetPos.z - enemy.position.z;
@@ -7452,6 +8590,25 @@ export class FirstPersonGameEngine {
       }
     }
 
+    if (this.isPatientZeroMode) {
+      this.pzAlliedHordeCount = alliedHordeCount;
+      const crouchVis = this.isCrawling ? 8 : isPlayerCrouching ? 22 : isFlashlightOn ? 65 : 42;
+      const targetVis = anyAlertOnPlayer ? 100 : Math.max(maxGuardSuspicion, !this.pzExposed ? 0 : crouchVis);
+      this.pzStealthVisibility = THREE.MathUtils.damp(this.pzStealthVisibility, targetVis, 8, simDt);
+      this.pzStealthState = anyAlertOnPlayer
+        ? 'HUNTED'
+        : this.pzStealthVisibility >= 70
+          ? 'SPOTTED'
+          : this.pzStealthVisibility >= 36
+            ? 'CAUTIOUS'
+            : 'HIDDEN';
+      this.pzAmbushReady = Boolean(
+        this.pzExposed &&
+          nearAmbushVictim &&
+          (this.pzStealthState === 'HIDDEN' || this.pzStealthState === 'CAUTIOUS' || isPlayerCrouching || this.isCrawling)
+      );
+    }
+
     // Host-authoritative smooth co-op monster synchronization broadcast (20 Hz)
     if (this.isCoopSession && this.monsterNetSync.shouldBroadcast(simDt, 20)) {
       this.monsterNetSync.broadcastSnapshots(this.exportMonsterSnapshots());
@@ -7511,6 +8668,20 @@ export class FirstPersonGameEngine {
           if (Math.min(hitDist, midDist) < 0.85) {
             this.damagePlayer(p.damage, p.mesh.position);
             remove = true;
+          } else if (this.isPatientZeroMode) {
+            for (const ally of this.enemies) {
+              if (!ally.active || ally.state === 'DEAD' || ally.faction !== 'infected_ally') continue;
+              const dAlly = p.mesh.position.distanceTo(ally.position.clone().setY(ally.position.y + 1.1));
+              if (dAlly < 0.9) {
+                ally.health -= p.damage;
+                ally.hitFlashTimer = 0.14;
+                if (ally.health <= 0) {
+                  ally.state = 'DEAD';
+                }
+                remove = true;
+                break;
+              }
+            }
           }
         }
       }
@@ -7604,6 +8775,23 @@ export class FirstPersonGameEngine {
   }
 
   private updateAbilitiesAndWorld(dt: number): void {
+    if (this.isPatientZeroMode) {
+      if (this.pzSporeCharges < this.pzSporeMaxCharges) {
+        this.pzSporeRechargeTimer -= dt;
+        if (this.pzSporeRechargeTimer <= 0) {
+          this.pzSporeCharges += 1;
+          this.pzSporeRechargeTimer =
+            this.pzSporeCharges < this.pzSporeMaxCharges ? this.pzSporeRechargeTotal : 0;
+          this.pushHud(true);
+        }
+      }
+      if (this.pzPredatorSenseTimer > 0) {
+        this.pzPredatorSenseTimer = Math.max(0, this.pzPredatorSenseTimer - dt);
+      }
+      if (this.pzPounceCooldown > 0) {
+        this.pzPounceCooldown = Math.max(0, this.pzPounceCooldown - dt);
+      }
+    }
     if (this.abilityCooldownRemaining > 0) {
       this.abilityCooldownRemaining = Math.max(0, this.abilityCooldownRemaining - dt);
     }
@@ -7959,14 +9147,20 @@ export class FirstPersonGameEngine {
     if (!force && now - this.lastHudPush < 50) return;
     this.lastHudPush = now;
 
-    const closest = this.findClosestInteractable();
+    const closestWorld = this.findClosestInteractable();
+    const closestNpc = this.findClosestTransformableNpc();
+    const useNpcPrompt =
+      Boolean(closestNpc) &&
+      (!closestWorld ||
+        closestNpc!.position.distanceTo(this.playerPos) <=
+          closestWorld.position.distanceTo(this.playerPos) + 0.35);
     const blips: MinimapBlip[] = [];
     for (const e of this.enemies) {
       if (!e.active || e.state === 'DEAD' || e.huskCollapsed) continue;
       blips.push({
         x: e.position.x,
         z: e.position.z,
-        kind: e.isBoss ? 'boss' : 'enemy',
+        kind: e.isBoss ? 'boss' : e.faction === 'infected_ally' ? 'objective' : 'enemy',
       });
     }
     if (this.objectiveTarget) {
@@ -8018,9 +9212,13 @@ export class FirstPersonGameEngine {
             : bossLabel?.subtitle ?? 'APEX BIOMECHANICAL THREAT';
 
     let interactScreenPos: { x: number; y: number } | null = null;
-    if (closest) {
-      _vec3A.copy(closest.position);
-      _vec3A.y += 0.45;
+    const promptWorldPos = useNpcPrompt && closestNpc
+      ? closestNpc.position.clone().add(new THREE.Vector3(0, 1.35, 0))
+      : closestWorld
+        ? closestWorld.position.clone().add(new THREE.Vector3(0, 0.45, 0))
+        : null;
+    if (promptWorldPos) {
+      _vec3A.copy(promptWorldPos);
       _vec3A.project(this.camera);
       if (_vec3A.z > -1 && _vec3A.z < 1) {
         let sx = THREE.MathUtils.clamp((_vec3A.x + 1) * 0.5, 0.14, 0.86);
@@ -8031,6 +9229,12 @@ export class FirstPersonGameEngine {
         interactScreenPos = { x: sx, y: sy };
       }
     }
+
+    const resolvedInteractPrompt = useNpcPrompt && closestNpc
+      ? `[E] INFECT ${getNpcRoleLabel(closestNpc.type)}`
+      : closestWorld
+        ? `[E] ${closestWorld.label}`
+        : null;
 
     this.callbacks.onHudUpdate({
       health: Math.ceil(this.health),
@@ -8069,9 +9273,9 @@ export class FirstPersonGameEngine {
       objectiveDistance,
       objectiveBearingDeg,
       compassHeading: Math.round(heading),
-      interactPrompt: closest ? `[E] ${closest.label}` : null,
+      interactPrompt: resolvedInteractPrompt,
       interactScreenPos,
-      interactEducationId: closest?.educationId ?? null,
+      interactEducationId: useNpcPrompt ? null : closestWorld?.educationId ?? null,
       monstersFrozen: this.educationFrozen,
       radioBanner: this.radioBanner,
       operativeQuip: this.operativeQuip,
@@ -8126,10 +9330,12 @@ export class FirstPersonGameEngine {
       inventory: [...this.inventory],
       enemiesDefeated: this.enemiesDefeated,
       elapsedSeconds: Math.floor(this.elapsedSeconds),
-      heartbeatBpm: Math.round(this.heartbeatBpm),
-      heartbeatIntensity: Number(this.heartbeatIntensity.toFixed(3)),
-      heartbeatPulse: Number(this.heartbeatPulse.toFixed(3)),
+      heartbeatBpm: this.isDead ? 0 : Math.round(this.heartbeatBpm),
+      heartbeatIntensity: this.isDead ? 0 : Number(this.heartbeatIntensity.toFixed(3)),
+      heartbeatPulse: this.isDead ? 0 : Number(this.heartbeatPulse.toFixed(3)),
       lastHeartbeatAt: this.lastHeartbeatAt,
+      heartbeatHealthStress: this.isDead ? 0 : Number(this.heartbeatHealthStress.toFixed(3)),
+      heartbeatThreatStress: this.isDead ? 0 : Number(this.heartbeatThreatStress.toFixed(3)),
       nearestThreatDistance:
         this.nearestThreatDistance !== null ? Math.round(this.nearestThreatDistance * 10) / 10 : null,
       proximityThreatDetected: this.proximityThreatDetected,
@@ -8162,6 +9368,25 @@ export class FirstPersonGameEngine {
       armourBanner: this.armourBanner,
       bodyArmourLost: this.bodyArmourLost,
       thirdPersonView: this.thirdPersonView,
+      isPatientZeroMode: this.isPatientZeroMode,
+      infectedCount: this.pzInfectedCount,
+      infectedQuota: this.pzInfectedQuota,
+      alliedHordeCount: this.pzAlliedHordeCount,
+      stealthState: this.pzStealthState,
+      stealthVisibility: Math.round(this.pzStealthVisibility),
+      ambushReady: this.pzAmbushReady,
+      sporeCharges: this.pzSporeCharges,
+      sporeMaxCharges: this.pzSporeMaxCharges,
+      sporeCooldownRemaining: Number(this.pzSporeRechargeTimer.toFixed(1)),
+      sporeCooldownTotal: this.pzSporeRechargeTotal,
+      predatorSenseActive: this.pzPredatorSenseTimer > 0,
+      biomassCores: this.campaign.pzBiomassCores ?? 0,
+      mutationStage: this.pzMutationStage,
+      pzChapterNumber: this.isPatientZeroMode ? getPatientZeroChapterNumber(this.missionId) : undefined,
+      pzAssimilationPercent: this.isPatientZeroMode ? getChapterInfectionMetrics(getPatientZeroChapterNumber(this.missionId)).assimilationPercent : undefined,
+      pzTierTitle: this.isPatientZeroMode ? getChapterInfectionMetrics(getPatientZeroChapterNumber(this.missionId)).tierTitle : undefined,
+      pzTierSubtitle: this.isPatientZeroMode ? getChapterInfectionMetrics(getPatientZeroChapterNumber(this.missionId)).tierSubtitle : undefined,
+      pzHudVeinAlpha: this.isPatientZeroMode ? getChapterInfectionMetrics(getPatientZeroChapterNumber(this.missionId)).hudVeinVignetteAlpha : undefined,
     });
   }
 
@@ -8280,8 +9505,16 @@ export class FirstPersonGameEngine {
 
   private updateHeartbeat(dt: number): void {
     const hpRatio = this.health / Math.max(1, this.maxHealth);
-    const lowHealthStress =
-      hpRatio < 0.55 ? Math.min(1, Math.pow((0.55 - hpRatio) / 0.55, 0.85)) : 0;
+    // Smooth two-stage health stress: gentle rise below 88% HP, sharp adrenaline escalation below 55% HP
+    const mildHealthStress =
+      hpRatio < 0.88 ? ((0.88 - hpRatio) / 0.88) * 0.28 : 0;
+    const criticalHealthStress =
+      hpRatio < 0.58 ? Math.pow((0.58 - hpRatio) / 0.58, 0.88) * 0.92 : 0;
+    const hitAdrenaline = this.damageFlash > 0.04 ? Math.min(0.32, this.damageFlash * 0.42) : 0;
+    const lowHealthStress = Math.min(
+      1,
+      Math.max(mildHealthStress + hitAdrenaline * 0.65, criticalHealthStress + hitAdrenaline * 0.35)
+    );
 
     const CRITICAL_RADIUS = 5.0;
     const CRITICAL_RADIUS_SQ = 25.0;
@@ -8297,6 +9530,8 @@ export class FirstPersonGameEngine {
     for (let i = 0; i < this.enemies.length; i++) {
       const enemy = this.enemies[i];
       if (!enemy.active || enemy.state === 'DEAD' || enemy.huskCollapsed) continue;
+      if (enemy.faction === 'infected_ally') continue;
+      if (this.isPatientZeroMode && !this.pzExposed) continue;
       const dx = enemy.position.x - px;
       const dy = enemy.position.y - py;
       const dz = enemy.position.z - pz;
@@ -8316,17 +9551,17 @@ export class FirstPersonGameEngine {
         enemy.type === 'void_walker';
 
       const isAggressive = enemy.state === 'CHASE' || enemy.state === 'ATTACK';
-      let radius = 9;
-      let weight = 0.4;
+      let radius = 14;
+      let weight = 0.48;
       if (enemy.isBoss) {
-        radius = 32;
+        radius = 34;
         weight = 1.0;
       } else if (isElite) {
-        radius = 22;
-        weight = isAggressive ? 0.94 : 0.78;
+        radius = 24;
+        weight = isAggressive ? 0.96 : 0.8;
       } else if (isAggressive) {
-        radius = 16;
-        weight = 0.76;
+        radius = 18;
+        weight = 0.82;
       }
 
       // Skip sqrt when outside both heartbeat radius and critical 5m detection zone
@@ -8344,7 +9579,7 @@ export class FirstPersonGameEngine {
 
       if (dist < radius) {
         const proximity = 1 - dist / radius;
-        const stress = Math.pow(proximity, 0.8) * weight;
+        const stress = Math.pow(proximity, 0.78) * weight;
         if (stress > maxThreatStress) {
           maxThreatStress = stress;
         }
@@ -8393,19 +9628,27 @@ export class FirstPersonGameEngine {
 
     const criticalHeartbeatFloor =
       criticalCount > 0 ? 0.56 + targetProximity * 0.44 : 0;
+    const threatStressCombined = Math.max(maxThreatStress, criticalHeartbeatFloor);
+
+    const healthSmooth = lowHealthStress > this.heartbeatHealthStress ? 6.0 : 2.5;
+    this.heartbeatHealthStress +=
+      (lowHealthStress - this.heartbeatHealthStress) * Math.min(1, dt * healthSmooth);
+    const threatSmooth = threatStressCombined > this.heartbeatThreatStress ? 6.2 : 2.6;
+    this.heartbeatThreatStress +=
+      (threatStressCombined - this.heartbeatThreatStress) * Math.min(1, dt * threatSmooth);
+
     const targetIntensity = Math.min(
       1,
       Math.max(
         lowHealthStress,
-        maxThreatStress,
-        criticalHeartbeatFloor,
-        lowHealthStress * 0.68 + maxThreatStress * 0.52
+        threatStressCombined,
+        lowHealthStress * 0.68 + maxThreatStress * 0.56
       )
     );
-    const smoothRate = targetIntensity > this.heartbeatIntensity ? 5.6 : 2.4;
+    const smoothRate = targetIntensity > this.heartbeatIntensity ? 5.8 : 2.4;
     this.heartbeatIntensity += (targetIntensity - this.heartbeatIntensity) * Math.min(1, dt * smoothRate);
-    const crowdBpmBonus = criticalCount > 1 ? Math.min(16, (criticalCount - 1) * 7) : 0;
-    this.heartbeatBpm = 70 + this.heartbeatIntensity * 94 + crowdBpmBonus;
+    const crowdBpmBonus = criticalCount > 1 ? Math.min(18, (criticalCount - 1) * 7) : 0;
+    this.heartbeatBpm = 68 + this.heartbeatIntensity * 98 + crowdBpmBonus;
     this.heartbeatPulse = Math.max(0, this.heartbeatPulse - dt * 3.8);
 
     this.heartbeatPhase += dt * (this.heartbeatBpm / 60);
@@ -8876,6 +10119,7 @@ export class FirstPersonGameEngine {
       this.disposeObject3D(rp.group);
     }
     this.remotePlayers.clear();
+    this.pzNpcTransformations.clear();
 
     if (this.turretRefs) {
       this.scene.remove(this.turretRefs.root);

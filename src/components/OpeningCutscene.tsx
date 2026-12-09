@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Atom, BookOpen, Radio, Volume2, VolumeX, Sparkles } from 'lucide-react';
+import { Atom, Sparkles } from 'lucide-react';
 import { HorrorAudioEngine } from '../game/audio';
 import {
   CUTSCENE_TOTAL_DURATION,
@@ -7,6 +7,7 @@ import {
   OpeningCutsceneEngine,
 } from '../game/cutscene';
 import { EDUCATIONAL_BY_ID } from '../game/educationData';
+import { CinemaHudDock } from './CinemaHudDock';
 import { EducationalDiagram } from './EducationalDiagram';
 
 interface Props {
@@ -26,6 +27,7 @@ export const OpeningCutscene: React.FC<Props> = ({ audio, onComplete, onSkip }) 
 
   const [audioUnlocked, setAudioUnlocked] = useState(() => audio.isUnlocked());
   const [showScienceBriefing, setShowScienceBriefing] = useState(false);
+  const [dockCollapsed, setDockCollapsed] = useState(false);
   const [narrating, setNarrating] = useState(false);
   const [overlay, setOverlay] = useState<CutsceneOverlayState>({
     elapsed: 0,
@@ -135,46 +137,9 @@ export const OpeningCutscene: React.FC<Props> = ({ audio, onComplete, onSkip }) 
         />
       )}
 
-      {/* Top Cinema Letterbox Bar */}
-      <div className="absolute top-0 left-0 right-0 h-11 sm:h-14 bg-black/95 z-30 flex items-center justify-between px-4 sm:px-6 border-b border-zinc-900">
-        <span className="text-[11px] font-mono-tech tracking-[0.22em] text-zinc-400">
-          THE WORLD HAS ROTTEN
-        </span>
-        <div className="flex items-center gap-3">
-          <button
-            onClick={() => setShowScienceBriefing((prev) => !prev)}
-            className={`flex items-center gap-1.5 px-2.5 py-1 border text-[10px] font-mono-tech tracking-wider transition-colors cursor-pointer ${
-              showScienceBriefing
-                ? 'border-sky-500/80 bg-sky-950/60 text-sky-200'
-                : 'border-zinc-700 bg-zinc-900/80 text-zinc-300 hover:border-sky-500/60'
-            }`}
-          >
-            <BookOpen className="w-3.5 h-3.5 text-sky-400" />
-            <span>{showScienceBriefing ? 'HIDE METEOR SCIENCE' : 'WHAT IS A METEOR?'}</span>
-          </button>
-          {!audioUnlocked ? (
-            <button
-              onClick={() => {
-                audio.unlock();
-                setAudioUnlocked(true);
-              }}
-              className="flex items-center gap-1.5 text-[11px] font-mono-tech tracking-wider text-amber-400 hover:text-amber-300 cursor-pointer"
-            >
-              <VolumeX className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">CLICK TO ENABLE AUDIO</span>
-            </button>
-          ) : (
-            <span className="hidden sm:flex items-center gap-1.5 text-[11px] font-mono-tech tracking-wider text-zinc-500">
-              <Volume2 className="w-3.5 h-3.5 text-red-500/80" />
-              <span>AUDIO ACTIVE</span>
-            </span>
-          )}
-        </div>
-      </div>
-
-      {/* Educational Meteor Briefing Card (Act 01 & Toggleable) */}
+      {/* Educational Meteor Briefing Card (Toggleable from Cinema HUD Dock) */}
       {showScienceBriefing && meteorEntry && (
-        <div className="absolute top-14 sm:top-16 right-3 sm:right-6 z-25 w-[min(94vw,430px)] bg-[#070a10]/92 border border-sky-800/70 p-4 space-y-3 shadow-2xl">
+        <div className="absolute top-4 sm:top-6 right-3 sm:right-6 z-25 w-[min(94vw,430px)] bg-[#070a10]/95 border border-sky-800/70 p-4 space-y-3 shadow-2xl">
           <div className="flex items-center justify-between gap-2 border-b border-zinc-800 pb-2">
             <div>
               <div className="flex items-center gap-1.5 text-[10px] font-mono-tech tracking-widest text-sky-300">
@@ -242,7 +207,7 @@ export const OpeningCutscene: React.FC<Props> = ({ audio, onComplete, onSkip }) 
 
       {/* Statement Overlay */}
       {overlay.statementLines && (
-        <div className="absolute inset-x-0 bottom-24 sm:bottom-28 z-20 flex flex-col items-center justify-center pointer-events-none px-6 text-center space-y-2.5">
+        <div className="absolute inset-x-0 bottom-28 sm:bottom-32 z-20 flex flex-col items-center justify-center pointer-events-none px-6 text-center space-y-2.5">
           {overlay.statementLines.map((line, i) => (
             <p
               key={i}
@@ -259,49 +224,33 @@ export const OpeningCutscene: React.FC<Props> = ({ audio, onComplete, onSkip }) 
         </div>
       )}
 
-      {/* Military Radio Banner (Scene 5) */}
-      {overlay.radioBanner && (
-        <div className="absolute inset-x-0 bottom-20 sm:bottom-24 z-20 flex justify-center pointer-events-none px-4">
-          <div
-            className={`max-w-xl w-full px-5 py-3.5 border ${
-              overlay.radioBanner.disconnected
-                ? 'bg-[#170608]/95 border-red-600 text-red-300'
-                : 'bg-[#080b10]/92 border-red-900/75 text-zinc-100'
-            }`}
-          >
-            <div className="flex items-center justify-center gap-2 text-[11px] font-mono-tech tracking-widest text-red-400">
-              <Radio className="w-3.5 h-3.5" />
-              <span>{overlay.radioBanner.speaker}</span>
-            </div>
-            <p className="text-sm sm:text-base font-medium text-center mt-1.5 leading-snug">
-              {overlay.radioBanner.text}
-            </p>
-          </div>
-        </div>
-      )}
-
-      {/* Bottom Letterbox Bar with Progress + Skip */}
-      <div className="absolute bottom-0 left-0 right-0 h-12 sm:h-14 bg-black/95 z-30 flex items-center justify-between px-4 sm:px-6 border-t border-zinc-900/80">
-        <div className="flex items-center gap-3 text-[11px] font-mono-tech text-zinc-500">
-          <span>PROLOGUE · ACT 0{overlay.sceneIndex} / 05</span>
-          <div className="hidden sm:block w-36 h-1 bg-zinc-900 overflow-hidden">
-            <div className="h-full bg-red-600/85" style={{ width: `${progressPct}%` }} />
-          </div>
-        </div>
-
-        <button
-          onClick={() => {
-            stopNarration();
-            audio.unlock();
-            audio.playClick(true);
-            audio.setCutsceneDrone('normal');
-            onSkip();
-          }}
-          className="px-4 py-1.5 bg-zinc-900 hover:bg-red-800 border border-zinc-700 hover:border-red-500 text-[11px] font-mono-tech tracking-widest text-zinc-200 transition-colors cursor-pointer whitespace-nowrap"
-        >
-          SKIP INTRO [SPACE / ESC]
-        </button>
-      </div>
+      {/* Unified Collapsible Cinema HUD Dock */}
+      <CinemaHudDock
+        chapterTag={`THE WORLD HAS ROTTEN · PROLOGUE ACT 0${overlay.sceneIndex} / 05`}
+        progressPct={progressPct}
+        elapsedSec={overlay.elapsed}
+        totalSec={overlay.totalDuration}
+        accentColor="#dc2626"
+        collapsed={dockCollapsed}
+        onToggleCollapsed={() => setDockCollapsed((v) => !v)}
+        audioUnlocked={audioUnlocked}
+        onUnlockAudio={() => {
+          audio.unlock();
+          setAudioUnlocked(audio.isUnlocked());
+        }}
+        onSkip={() => {
+          stopNarration();
+          audio.unlock();
+          audio.playClick(true);
+          audio.setCutsceneDrone('normal');
+          onSkip();
+        }}
+        skipLabel="SKIP INTRO [SPACE / ESC]"
+        dialogue={overlay.radioBanner}
+        briefingLabel={showScienceBriefing ? 'HIDE METEOR SCIENCE' : 'WHAT IS A METEOR?'}
+        briefingOpen={showScienceBriefing}
+        onToggleBriefing={() => setShowScienceBriefing((prev) => !prev)}
+      />
     </div>
   );
 };

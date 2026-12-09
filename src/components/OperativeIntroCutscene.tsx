@@ -1,12 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { FastForward } from 'lucide-react';
 import { HorrorAudioEngine } from '../game/audio';
+import {
+  createStudioComposer,
+  createStudioEnvironment,
+  createStudioRenderer,
+  detectSoftwareWebGL,
+  disposeSceneResources,
+  scheduleAfterDraw,
+  StudioComposerBundle,
+} from '../game/cutsceneStudio';
 import { CHARACTERS } from '../game/data';
 import {
   buildAutomatedTurret,
@@ -18,6 +21,7 @@ import {
 import { getOperativeIntroSpec } from '../game/operativeIntros';
 import { createProceduralTextures } from '../game/textures';
 import { CharacterId } from '../game/types';
+import { CinemaHudDock } from './CinemaHudDock';
 
 interface Props {
   characterId: CharacterId;
@@ -41,6 +45,9 @@ export const OperativeIntroCutscene: React.FC<Props> = ({
   const [caption, setCaption] = useState(spec.beats[0]?.caption ?? '');
   const [showTitleCard, setShowTitleCard] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [dockCollapsed, setDockCollapsed] = useState(false);
+  const [audioUnlocked, setAudioUnlocked] = useState(() => audio.isUnlocked());
   const doneRef = useRef(false);
 
   useEffect(() => {
@@ -74,56 +81,30 @@ export const OperativeIntroCutscene: React.FC<Props> = ({
     );
     audio.playOperativeIntroCue(characterId);
 
-    const isSoftwareGl = (() => {
-      const gl = document.createElement('canvas').getContext('webgl2');
-      if (!gl) return true;
-      const ext = gl.getExtension('WEBGL_debug_renderer_info');
-      const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
-      const gpu = String(gl.getParameter(param));
-      gl.getExtension('WEBGL_lose_context')?.loseContext();
-      return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
-    })();
-
+    const isSoftwareGl = detectSoftwareWebGL();
     const w = container.clientWidth || window.innerWidth;
     const h = container.clientHeight || window.innerHeight;
-    const renderer = new THREE.WebGLRenderer({
-      antialias: !isSoftwareGl,
-      powerPreference: 'high-performance',
-    });
-    renderer.outputColorSpace = THREE.SRGBColorSpace;
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.15;
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
-    renderer.setSize(w, h);
-    renderer.shadowMap.enabled = !isSoftwareGl;
-    container.appendChild(renderer.domElement);
+    const renderer = createStudioRenderer(container, isSoftwareGl, 1.15);
+    const envTex = createStudioEnvironment(renderer, 0.06);
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(spec.fogColor);
     scene.fog = new THREE.FogExp2(spec.fogColor, 0.052);
-
-    const pmrem = new THREE.PMREMGenerator(renderer);
-    scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.06).texture;
-    scene.environmentIntensity = 0.35;
-    pmrem.dispose();
+    scene.environment = envTex;
+    scene.environmentIntensity = 0.38;
 
     const camera = new THREE.PerspectiveCamera(42, w / h, 0.1, 80);
 
-    let composer: EffectComposer | null = null;
-    let bloomPass: UnrealBloomPass | null = null;
+    let studioComposer: StudioComposerBundle | null = null;
     if (!isSoftwareGl) {
-      composer = new EffectComposer(renderer);
-      composer.addPass(new RenderPass(scene, camera));
-      bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.35, 0.45, 0.78);
-      composer.addPass(bloomPass);
-      composer.addPass(new OutputPass());
+      studioComposer = createStudioComposer(renderer, scene, camera, w, h, 0.36, 0.45, 0.78);
     }
 
     const textures = createProceduralTextures(renderer);
 
     // Cinematic Lighting Rig
     const hemi = new THREE.HemisphereLight(0x475569, 0x090b10, 0.65);
-    const keyLight = new THREE.DirectionalLight(0xfff1e0, 2.2);
+    const keyLight = new THREE.DirectionalLight(0xfff1e0, 2.25);
     keyLight.position.set(3.2, 5.4, 3.8);
     keyLight.castShadow = !isSoftwareGl;
     const rimLight = new THREE.PointLight(spec.accentHex, 9.5, 16, 1.5);
@@ -177,6 +158,28 @@ export const OperativeIntroCutscene: React.FC<Props> = ({
       const crate = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.72, 0.8), floorMat);
       crate.position.set(0.85, 0.36, 0.55);
       scene.add(crate);
+
+      if (characterId === 'god') {
+        const haloRing = new THREE.Mesh(
+          new THREE.TorusGeometry(1.65, 0.03, 8, 48),
+          new THREE.MeshBasicMaterial({ color: 0xfbbf24 })
+        );
+        haloRing.rotation.x = Math.PI / 2;
+        haloRing.position.set(0, 0.06, 0);
+        const nexusBeam = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.95, 1.25, 5.5, 24, 1, true),
+          new THREE.MeshBasicMaterial({
+            color: 0xf59e0b,
+            transparent: true,
+            opacity: 0.08,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+            blending: THREE.AdditiveBlending,
+          })
+        );
+        nexusBeam.position.set(0, 2.75, 0);
+        scene.add(haloRing, nexusBeam);
+      }
     } else if (spec.environmentKind === 'skyscraper') {
       // Elevated rooftop parapet overlooking ruined towers & silhouettes of infected below
       const parapet = new THREE.Mesh(new THREE.BoxGeometry(8, 0.78, 0.45), wallMat);
@@ -262,8 +265,31 @@ export const OperativeIntroCutscene: React.FC<Props> = ({
     const dustPts = new THREE.Points(dustGeo, dustMat);
     scene.add(dustPts);
 
+    // Low-lying atmospheric volumetric mist layer
+    const mistCount = isSoftwareGl ? 14 : 30;
+    const mistPos = new Float32Array(mistCount * 3);
+    for (let i = 0; i < mistCount; i++) {
+      mistPos[i * 3] = (Math.random() - 0.5) * 11;
+      mistPos[i * 3 + 1] = 0.28 + Math.random() * 1.1;
+      mistPos[i * 3 + 2] = (Math.random() - 0.5) * 10;
+    }
+    const mistGeo = new THREE.BufferGeometry();
+    mistGeo.setAttribute('position', new THREE.BufferAttribute(mistPos, 3));
+    const mistMat = new THREE.PointsMaterial({
+      map: textures.smokeSpriteMap,
+      color: spec.accentHex,
+      size: 2.8,
+      transparent: true,
+      opacity: 0.14,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    const mistPts = new THREE.Points(mistGeo, mistMat);
+    scene.add(mistPts);
+
     let frameId = 0;
     let disposed = false;
+    let contextLost = false;
     let lastTime = performance.now();
     let elapsed = 0;
     const firedCues = new Set<number>();
@@ -279,24 +305,12 @@ export const OperativeIntroCutscene: React.FC<Props> = ({
       else if (cue === 'ability') audio.playAbility('overdrive');
     };
 
-    const afterDraw = (cb: () => void) => {
-      const gl = renderer.getContext() as WebGL2RenderingContext;
-      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-      gl.flush();
-      const poll = () => {
-        if (disposed) return;
-        const st = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
-        if (st === gl.UNSIGNALED) frameId = window.setTimeout(poll, 5);
-        else {
-          if (sync) gl.deleteSync(sync);
-          frameId = window.setTimeout(cb, 60);
-        }
-      };
-      frameId = window.setTimeout(poll, 5);
-    };
-
     const tick = () => {
       if (disposed) return;
+      if (contextLost) {
+        frameId = requestAnimationFrame(tick);
+        return;
+      }
       const now = performance.now();
       const dt = Math.min(0.05, (now - lastTime) / 1000);
       lastTime = now;
@@ -305,6 +319,7 @@ export const OperativeIntroCutscene: React.FC<Props> = ({
       const t = elapsed;
       const p = Math.min(1, t / spec.durationSec);
       setProgress(p);
+      setElapsedSec(t);
 
       // Update beat captions & SFX
       let activeBeatText = spec.beats[0]?.caption ?? '';
@@ -425,10 +440,11 @@ export const OperativeIntroCutscene: React.FC<Props> = ({
         }
       }
 
+      mistPts.rotation.y -= dt * 0.04;
       camera.position.copy(_camPos);
       camera.lookAt(_lookAt);
 
-      if (!isSoftwareGl && composer) composer.render();
+      if (!isSoftwareGl && studioComposer) studioComposer.composer.render();
       else renderer.render(scene, camera);
 
       if (p >= 1) {
@@ -439,8 +455,19 @@ export const OperativeIntroCutscene: React.FC<Props> = ({
         return;
       }
 
-      if (isSoftwareGl) afterDraw(tick);
-      else frameId = requestAnimationFrame(tick);
+      if (isSoftwareGl) {
+        scheduleAfterDraw(
+          renderer,
+          () => disposed,
+          (id) => {
+            frameId = id;
+          },
+          tick,
+          60
+        );
+      } else {
+        frameId = requestAnimationFrame(tick);
+      }
     };
 
     const onResize = () => {
@@ -449,10 +476,20 @@ export const OperativeIntroCutscene: React.FC<Props> = ({
       camera.aspect = nw / nh;
       camera.updateProjectionMatrix();
       renderer.setSize(nw, nh);
-      composer?.setSize(nw, nh);
-      bloomPass?.resolution.set(nw, nh);
+      studioComposer?.composer.setSize(nw, nh);
+      studioComposer?.bloomPass.resolution.set(nw, nh);
+    };
+    const onContextLost = (ev: Event) => {
+      ev.preventDefault();
+      contextLost = true;
+    };
+    const onContextRestored = () => {
+      contextLost = false;
+      lastTime = performance.now();
     };
     window.addEventListener('resize', onResize);
+    renderer.domElement.addEventListener('webglcontextlost', onContextLost);
+    renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
 
     tick();
 
@@ -461,17 +498,12 @@ export const OperativeIntroCutscene: React.FC<Props> = ({
       cancelAnimationFrame(frameId);
       window.clearTimeout(frameId);
       window.removeEventListener('resize', onResize);
+      renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
+      renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
+      disposeSceneResources(scene);
       textures.dispose();
-      dustGeo.dispose();
-      dustMat.dispose();
-      scene.traverse((obj) => {
-        if (obj instanceof THREE.Mesh) {
-          obj.geometry.dispose();
-          if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
-          else obj.material.dispose();
-        }
-      });
-      composer?.dispose();
+      envTex.dispose();
+      studioComposer?.dispose();
       renderer.dispose();
       if (renderer.domElement.parentElement === container) {
         container.removeChild(renderer.domElement);
@@ -483,39 +515,10 @@ export const OperativeIntroCutscene: React.FC<Props> = ({
     <div className="fixed inset-0 z-50 bg-black select-none">
       <div ref={mountRef} className="w-full h-full" />
 
-      {/* Top Classification Strip & Skip Button */}
-      <div className="fixed top-0 inset-x-0 p-5 sm:p-8 flex items-start justify-between pointer-events-none">
-        <div>
-          <div className="text-[11px] font-mono-tech tracking-[0.28em] text-zinc-400">
-            OPERATIVE BRIEFING // YEAR 3062 AD
-          </div>
-          <div
-            className="font-display text-lg sm:text-xl font-bold tracking-wider mt-0.5"
-            style={{ color: charDef.ability.accentColor }}
-          >
-            {charDef.callsign}
-          </div>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => {
-            if (!doneRef.current) {
-              doneRef.current = true;
-              onSkip();
-            }
-          }}
-          className="pointer-events-auto flex items-center gap-2 px-4 py-2 bg-[#0b0d12] hover:bg-red-900/80 border border-zinc-700 hover:border-red-500 text-xs font-mono-tech text-zinc-100 tracking-wider cursor-pointer transition-colors"
-        >
-          <span>SKIP INTRO [SPACE]</span>
-          <FastForward className="w-3.5 h-3.5" />
-        </button>
-      </div>
-
       {/* Dramatic Operative Name & Classification Reveal */}
       {showTitleCard && (
         <div className="fixed inset-x-0 top-1/4 flex flex-col items-center text-center pointer-events-none px-6 animate-fade-in">
-          <div className="bg-black/75 border-y border-zinc-700/80 px-8 py-4 max-w-2xl">
+          <div className="bg-black/80 border-y border-zinc-700/80 px-8 py-4 max-w-2xl">
             <div className="text-[11px] font-mono-tech tracking-[0.35em] text-zinc-400">
               OPERATIVE DESIGNATION
             </div>
@@ -529,23 +532,29 @@ export const OperativeIntroCutscene: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Bottom Cinematic Letterbox & Caption */}
-      <div className="fixed bottom-0 inset-x-0 bg-gradient-to-t from-black via-black/90 to-transparent pt-10 pb-6 px-6 sm:px-12 pointer-events-none">
-        <div className="max-w-3xl mx-auto text-center space-y-3">
-          <p className="font-sans text-sm sm:text-base text-zinc-100 tracking-wide">
-            {caption}
-          </p>
-          <div className="w-full h-1 bg-zinc-900 overflow-hidden">
-            <div
-              className="h-full transition-[width] duration-75"
-              style={{
-                width: `${Math.round(progress * 100)}%`,
-                backgroundColor: charDef.ability.accentColor,
-              }}
-            />
-          </div>
-        </div>
-      </div>
+      {/* Unified Collapsible Cinema HUD Dock */}
+      <CinemaHudDock
+        chapterTag={`OPERATIVE BRIEFING · ${charDef.callsign}`}
+        progressPct={Math.round(progress * 100)}
+        elapsedSec={elapsedSec}
+        totalSec={spec.durationSec}
+        accentColor={charDef.ability.accentColor}
+        collapsed={dockCollapsed}
+        onToggleCollapsed={() => setDockCollapsed((v) => !v)}
+        audioUnlocked={audioUnlocked}
+        onUnlockAudio={() => {
+          audio.unlock();
+          setAudioUnlocked(audio.isUnlocked());
+        }}
+        onSkip={() => {
+          if (!doneRef.current) {
+            doneRef.current = true;
+            onSkip();
+          }
+        }}
+        skipLabel="SKIP INTRO [SPACE]"
+        caption={caption}
+      />
     </div>
   );
 };

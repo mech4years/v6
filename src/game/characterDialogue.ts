@@ -398,6 +398,48 @@ const QUIP_LINES: Record<CharacterId, Record<QuipCategory, string[]>> = {
     ability_use: ['Discharging arc pulse!'],
     kill_streak: ['Links severed.'],
   },
+  patient_zero: {
+    deploy: [
+      'My veins are burning... I can hear every heartbeat behind the walls.',
+      'No turning back. The meteor woke something hungry inside me.',
+    ],
+    threat_close: [
+      'Their pulse is right in front of me—ready to turn.',
+      'Close enough to taste the fear.',
+    ],
+    low_ammo: [
+      'Spore glands recharging... stay in the shadows.',
+      'Need fresh biomass before another burst.',
+    ],
+    hurt: [
+      'Lead tears flesh—convert another host to mend!',
+      'Bullets burn, but the hive mends faster.',
+    ],
+    low_hp: [
+      'Biomass critical! Infect a host or feed on a node!',
+      'Body failing—need fresh cells immediately!',
+    ],
+    generator_repair: [
+      'The quarantine barrier is broken.',
+      'Path opened. Let the swarm spill through.',
+    ],
+    hazard: [
+      'Radiation only feeds the mutation.',
+      'The air tastes like Sector Zero.',
+    ],
+    boss_encounter: [
+      'Armored commander ahead—ambush from cover or swarm with the horde!',
+      'Heavy firepower! Stalk their flank before striking!',
+    ],
+    ability_use: [
+      'Spore cloud unleashed—breathe it in!',
+      'The Hive expands through every lung in this room.',
+    ],
+    kill_streak: [
+      'Another vessel joins the chorus.',
+      'They stop fighting once the spores take hold.',
+    ],
+  },
 };
 
 export interface StoryDialogueLine {

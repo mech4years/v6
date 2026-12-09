@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Film, Lock, Play, Sparkles, X, Radio, Eye, Compass, ChevronRight } from 'lucide-react';
+import { Film, Lock, Play, Sparkles, X } from 'lucide-react';
 import { CampaignState, CutsceneTargetId } from '../game/types';
 import { LEVEL_CUTSCENE_DEFS } from '../game/levelCutscenes';
 
@@ -16,6 +16,7 @@ interface ArchiveEntry {
   tag: string;
   reqLevel: number;
   isSecret?: boolean;
+  isOutbreak?: boolean;
 }
 
 const ARCHIVE_ENTRIES: ArchiveEntry[] = [
@@ -70,24 +71,63 @@ const ARCHIVE_ENTRIES: ArchiveEntry[] = [
   { id: 'level_12_intro', kind: 'intro', label: 'LVL 12 OPENING // THE BEGINNING', tag: 'SUBTERRANEAN ANCHOR CORE & THE ORIGIN', reqLevel: 12 },
   { id: 'level_12_outro', kind: 'outro', label: 'LVL 12 OUTRO // THE BEGINNING', tag: 'THE MASTER SPIRE HAS FALLEN', reqLevel: 12 },
 
-  // Endings
+  // Endings & Infection Sequence
+  { id: 'body_infected', kind: 'ending', label: 'INFECTION SEQUENCE: BODY INFECTED', tag: 'CELLULAR HIJACKING · THE FORMER', reqLevel: 1 },
   { id: 'ending_regular', kind: 'ending', label: 'CAMPAIGN FINALE: THE LAST SIGNAL', tag: 'THE WORLD HAS ROTTEN. BUT HUMANITY REMAINS', reqLevel: 12 },
   { id: 'ending_secret', kind: 'ending', label: 'SECRET FINALE: THE THING BEYOND THE STARS', tag: 'EASTER EGG // <THE ONE WHO SAW THE TRUTH>', reqLevel: 12, isSecret: true },
+
+  // Patient Zero (First Infected) Outbreak Chronicle
+  { id: 'pz_prologue', kind: 'prologue', label: 'OUTBREAK PROLOGUE: DANIEL VANCE', tag: 'NORMAL LAB TECH · NIGHT SHIFT EXPOSED', reqLevel: 1, isOutbreak: true },
+  { id: 'pz_01_intro', kind: 'intro', label: 'OUTBREAK CH.01 OPENING // THE NORMAL LIFE', tag: 'SECTOR ZERO CRYO LAB', reqLevel: 1, isOutbreak: true },
+  { id: 'pz_01_outro', kind: 'outro', label: 'OUTBREAK CH.01 OUTRO // GLASS SHATTERED', tag: 'THE FIRST HOST AWAKENS', reqLevel: 1, isOutbreak: true },
+  { id: 'pz_02_intro', kind: 'intro', label: 'OUTBREAK CH.02 OPENING // FIRST HUNGER', tag: 'SUBLEVEL CRYO CORRIDORS', reqLevel: 2, isOutbreak: true },
+  { id: 'pz_02_outro', kind: 'outro', label: 'OUTBREAK CH.02 OUTRO // TRACKED IN THE DARK', tag: 'CRYO WING OVERRUN', reqLevel: 2, isOutbreak: true },
+  { id: 'pz_03_intro', kind: 'intro', label: 'OUTBREAK CH.03 OPENING // CONTAINMENT BREACH', tag: 'BIOSAFETY ELEVATOR BAY', reqLevel: 3, isOutbreak: true },
+  { id: 'pz_03_outro', kind: 'outro', label: 'OUTBREAK CH.03 OUTRO // SURFACE ESCAPE', tag: 'WARDEN HALE ASSIMILATED', reqLevel: 3, isOutbreak: true },
+  { id: 'pz_04_intro', kind: 'intro', label: 'OUTBREAK CH.04 OPENING // SILENT STREETS', tag: 'COMMUTER TRANSIT PLAZA', reqLevel: 4, isOutbreak: true },
+  { id: 'pz_04_outro', kind: 'outro', label: 'OUTBREAK CH.04 OUTRO // MIDNIGHT SWARM', tag: 'TRANSIT CORRIDOR FALLS', reqLevel: 4, isOutbreak: true },
+  { id: 'pz_05_intro', kind: 'intro', label: 'OUTBREAK CH.05 OPENING // APARTMENT BLACKOUT', tag: 'SECTOR 7 RESIDENTIAL BLOCKS', reqLevel: 5, isOutbreak: true },
+  { id: 'pz_05_outro', kind: 'outro', label: 'OUTBREAK CH.05 OUTRO // NO LIGHTS LEFT', tag: 'CURFEW BROKEN', reqLevel: 5, isOutbreak: true },
+  { id: 'pz_06_intro', kind: 'intro', label: 'OUTBREAK CH.06 OPENING // HOSPITAL OVERRUN', tag: 'ST. JUDE BIO-WARD', reqLevel: 6, isOutbreak: true },
+  { id: 'pz_06_outro', kind: 'outro', label: 'OUTBREAK CH.06 OUTRO // SPORE TRIAGE', tag: 'PURGE TEAM TURNED', reqLevel: 6, isOutbreak: true },
+  { id: 'pz_07_intro', kind: 'intro', label: 'OUTBREAK CH.07 OPENING // THE CHECKPOINT FALLS', tag: 'HIGHWAY 9 BARRICADE', reqLevel: 7, isOutbreak: true },
+  { id: 'pz_07_outro', kind: 'outro', label: 'OUTBREAK CH.07 OUTRO // STEEL OVERWHELMED', tag: 'BLOCKADE SHATTERED', reqLevel: 7, isOutbreak: true },
+  { id: 'pz_08_intro', kind: 'intro', label: 'OUTBREAK CH.08 OPENING // THE ARCHIVIST VAULT', tag: 'DEAD MALL SERVER CONCOURSE', reqLevel: 8, isOutbreak: true },
+  { id: 'pz_08_outro', kind: 'outro', label: 'OUTBREAK CH.08 OUTRO // CORRUPTED RECORDS', tag: 'DIRECTOR SOLIS ASSIMILATED', reqLevel: 8, isOutbreak: true },
+  { id: 'pz_09_intro', kind: 'intro', label: 'OUTBREAK CH.09 OPENING // IRON QUARRY PURGE', tag: 'INDUSTRIAL REFINERY & SMELTER', reqLevel: 9, isOutbreak: true },
+  { id: 'pz_09_outro', kind: 'outro', label: 'OUTBREAK CH.09 OUTRO // FORGED IN CHITIN', tag: 'PURIFIERS DEVOURED', reqLevel: 9, isOutbreak: true },
+  { id: 'pz_10_intro', kind: 'intro', label: 'OUTBREAK CH.10 OPENING // SILENCING THE DISH', tag: 'HELIOS UPLINK ARRAY', reqLevel: 10, isOutbreak: true },
+  { id: 'pz_10_outro', kind: 'outro', label: 'OUTBREAK CH.10 OUTRO // 4.18 HZ HIVE PULSE', tag: 'SATELLITES HIJACKED', reqLevel: 10, isOutbreak: true },
+  { id: 'pz_11_intro', kind: 'intro', label: 'OUTBREAK CH.11 OPENING // VANGUARD LAST STAND', tag: 'ORBITAL DROP PAD ARES-IX', reqLevel: 11, isOutbreak: true },
+  { id: 'pz_11_outro', kind: 'outro', label: 'OUTBREAK CH.11 OUTRO // NO EVACUATION', tag: 'DROP PAD OVERRUN', reqLevel: 11, isOutbreak: true },
+  { id: 'pz_12_intro', kind: 'intro', label: 'OUTBREAK CH.12 OPENING // HIVE ASCENSION', tag: 'CHAMBER ZERO ANCHOR SPIRE', reqLevel: 12, isOutbreak: true },
+  { id: 'pz_12_outro', kind: 'outro', label: 'OUTBREAK CH.12 OUTRO // SILENCE BENEATH EARTH', tag: 'GENERAL KANE ASSIMILATED', reqLevel: 12, isOutbreak: true },
+  { id: 'pz_ending', kind: 'ending', label: 'OUTBREAK FINALE: PLANETARY HIVE', tag: 'ALL MINDS JOINED IN ONE PULSE', reqLevel: 12, isOutbreak: true },
 ];
 
 export const CinematicArchiveModal: React.FC<Props> = ({ campaign, onSelectCutscene, onClose }) => {
-  const [filter, setFilter] = useState<'all' | 'intros' | 'outros' | 'finales'>('all');
+  const [filter, setFilter] = useState<'all' | 'intros' | 'outros' | 'finales' | 'outbreak'>('all');
 
   const viewedIds = campaign.cinematicsViewedIds || ['cutscene_intro'];
   const unlockAll = campaign.unlockAllChapters;
 
   const isUnlocked = (entry: ArchiveEntry) => {
+    if (entry.isOutbreak) {
+      if (campaign.pzUnlockAllChapters || unlockAll) return true;
+      if (viewedIds.includes(entry.id)) return true;
+      if (entry.id === 'pz_prologue') return true;
+      const pzLvl = campaign.pzUnlockedLevel ?? 1;
+      const pzDone = campaign.pzCompletedMissionIds ?? [];
+      if (entry.kind === 'intro') return pzLvl >= entry.reqLevel;
+      const pzKey = `pz_${String(entry.reqLevel).padStart(2, '0')}`;
+      return pzDone.includes(pzKey) || pzLvl > entry.reqLevel;
+    }
     if (unlockAll) return true;
     if (entry.isSecret) {
       return !!campaign.secretEndingUnlocked || viewedIds.includes('ending_secret');
     }
     if (viewedIds.includes(entry.id)) return true;
-    if (entry.id === 'cutscene_intro') return true;
+    if (entry.id === 'cutscene_intro' || entry.id === 'body_infected') return true;
     // An intro is unlocked if the level is unlocked
     if (entry.kind === 'intro') {
       return campaign.unlockedLevel >= entry.reqLevel;
@@ -98,16 +138,17 @@ export const CinematicArchiveModal: React.FC<Props> = ({ campaign, onSelectCutsc
   };
 
   const filteredEntries = ARCHIVE_ENTRIES.filter((entry) => {
-    if (filter === 'intros') return entry.kind === 'intro';
-    if (filter === 'outros') return entry.kind === 'outro';
-    if (filter === 'finales') return entry.kind === 'ending' || entry.kind === 'prologue';
+    if (filter === 'outbreak') return Boolean(entry.isOutbreak);
+    if (filter === 'intros') return !entry.isOutbreak && entry.kind === 'intro';
+    if (filter === 'outros') return !entry.isOutbreak && entry.kind === 'outro';
+    if (filter === 'finales') return !entry.isOutbreak && (entry.kind === 'ending' || entry.kind === 'prologue');
     return true;
   });
 
   const totalUnlocked = ARCHIVE_ENTRIES.filter(isUnlocked).length;
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex items-center justify-center p-4 sm:p-8 animate-fade-in">
+    <div className="fixed inset-0 z-50 bg-black/95 flex items-center justify-center p-4 sm:p-8 animate-fade-in">
       <div className="bg-[#090d14] border border-zinc-800 w-full max-w-5xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-5 border-b border-zinc-800 bg-[#06080d]">
@@ -178,7 +219,17 @@ export const CinematicArchiveModal: React.FC<Props> = ({ campaign, onSelectCutsc
                 : 'border-zinc-800 text-zinc-400 hover:text-zinc-200'
             }`}
           >
-            PROLOGUE & FINALES (3)
+            PROLOGUE & FINALES (4)
+          </button>
+          <button
+            onClick={() => setFilter('outbreak')}
+            className={`px-3 py-1 border transition-colors cursor-pointer shrink-0 ${
+              filter === 'outbreak'
+                ? 'border-rose-500 bg-rose-950/70 text-rose-200'
+                : 'border-zinc-800 text-rose-400/80 hover:text-rose-200'
+            }`}
+          >
+            PATIENT ZERO OUTBREAK (26)
           </button>
         </div>
 
@@ -260,7 +311,7 @@ export const CinematicArchiveModal: React.FC<Props> = ({ campaign, onSelectCutsc
 
         {/* Footer */}
         <div className="px-6 py-4 border-t border-zinc-800 bg-[#06080d] flex items-center justify-between text-xs font-mono-tech text-zinc-400">
-          <span>Continuous Science-Fiction Horror Cinematic Chronicle (26 Scenes)</span>
+          <span>Continuous Science-Fiction Horror Cinematic Chronicle (27 Scenes)</span>
           <button
             onClick={onClose}
             className="px-4 py-2 border border-zinc-700 hover:border-zinc-500 text-zinc-200 cursor-pointer"

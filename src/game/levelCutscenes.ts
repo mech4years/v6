@@ -1,7 +1,29 @@
 import * as THREE from 'three';
+import {
+  createTentaclePhysicsState,
+  TentaclePhysicsState,
+  updateMonsterTentacles,
+} from './animation';
 import { HorrorAudioEngine } from './audio';
+import { BODY_INFECTED_DURATION } from './bodyInfectedCutscene';
+import {
+  createStudioComposer,
+  createStudioEnvironment,
+  createStudioRenderer,
+  detectSoftwareWebGL,
+  disposeSceneResources,
+  scheduleAfterDraw,
+  StudioComposerBundle,
+} from './cutsceneStudio';
+import { buildEnemyModel, EnemyModelRefs } from './models';
 import { CutsceneTargetId } from './types';
 import { createProceduralTextures, ProceduralTextureSet } from './textures';
+import {
+  buildInfectedVehicle,
+  buildRealisticSkyscraper,
+  createSkyscraperMaterials,
+} from './worldBuilder';
+import { buildPatientZeroCutsceneScene, PZ_CUTSCENE_DEFS } from './patientZeroCutscenes';
 
 export interface CutsceneDialogueCue {
   time: number;
@@ -1202,7 +1224,56 @@ export const LEVEL_CUTSCENE_DEFS: Record<CutsceneTargetId, CutsceneDefinition> =
       },
     ],
   },
-};
+  body_infected: {
+    id: 'body_infected',
+    kind: 'ending',
+    levelNumber: 0,
+    missionId: 'body_infected',
+    chapterTag: 'HOST MUTATION // PATHOGEN STAGE IV',
+    title: 'BODY INFECTED',
+    subtitle: 'CELLULAR HIJACKING · THE FORMER',
+    nextLevelTitle: 'SIGNAL LOST',
+    nextLocation: 'QUARANTINE CONTAINMENT BREACH',
+    finalStatement: 'THE FLESH IS ONLY A VESSEL.',
+    secondaryStatement: 'NEW HOST REGISTERED: THE FORMER',
+    audioDrone: 'lab',
+    totalDuration: BODY_INFECTED_DURATION,
+    dialogue: [
+      {
+        time: 0.6,
+        duration: 2.3,
+        speaker: 'BIOMETRIC TELEMETRY',
+        text: 'CARDIAC ARREST CONFIRMED. SUBDERMAL METALLIC SPORES BREACHING SUIT SEALS.',
+        sfx: 'signal_pulse',
+      },
+      {
+        time: 3.1,
+        duration: 3.4,
+        speaker: 'PATHOGEN SCAN · STAGE II',
+        text: 'VASCULAR HIJACK IN PROGRESS — CORRUPTED LATTICE SPREADING THROUGH SPINE AND NECK.',
+        sfx: 'creak',
+      },
+      {
+        time: 6.9,
+        duration: 3.6,
+        speaker: 'NEUROMUSCULAR OVERRIDE',
+        text: 'WARNING: MASSIVE MOTOR CORTEX SEIZURES DETECTED. HOST BODY NO LONGER HUMAN.',
+        sfx: 'stinger',
+      },
+      {
+        time: 10.9,
+        duration: 3.6,
+        speaker: 'HOST DESIGNATION // THE FORMER',
+        text: 'OCULAR IGNITION CONFIRMED. FALLEN OPERATIVE HAS REAWAKENED.',
+        sfx: 'alien_shriek',
+      },
+    ],
+  },
+  ...(PZ_CUTSCENE_DEFS as Record<string, CutsceneDefinition>),
+} as Record<CutsceneTargetId, CutsceneDefinition>;
+
+const _lvCamPos = new THREE.Vector3();
+const _lvLookAt = new THREE.Vector3();
 
 export class LevelCutsceneEngine {
   private container: HTMLElement;
@@ -1211,20 +1282,33 @@ export class LevelCutsceneEngine {
   private onStateUpdate: (state: CutsceneViewerState) => void;
   private onComplete: () => void;
 
+  private isSoftwareGl: boolean;
   private renderer: THREE.WebGLRenderer;
   private camera: THREE.PerspectiveCamera;
   private scene: THREE.Scene;
+  private envTex: THREE.Texture;
+  private composerBundle: StudioComposerBundle | null = null;
   private textures: ProceduralTextureSet;
   private animFrameId = 0;
-  private startTime = performance.now();
+  private lastTime = performance.now();
   private elapsed = 0;
   private isDisposed = false;
+  private completed = false;
+  private contextLost = false;
   private playedCues = new Set<number>();
 
   // Animated scene elements
   private dynamicLights: { light: THREE.Light; base: number; speed: number; pulse?: boolean }[] = [];
-  private animatedMeshes: { mesh: THREE.Object3D; rotSpeed?: THREE.Vector3; floatSpeed?: number; basePos?: THREE.Vector3 }[] = [];
+  private animatedMeshes: { mesh: THREE.Object3D; rotSpeed?: THREE.Vector3; floatSpeed?: number; baseY?: number }[] = [];
+  private featuredEnemies: {
+    refs: EnemyModelRefs;
+    tentacles: TentaclePhysicsState;
+    basePos: THREE.Vector3;
+    bobAmp: number;
+    swayAmp: number;
+  }[] = [];
   private particleCloud: THREE.Points | null = null;
+  private mistCloud: THREE.Points | null = null;
   private beamMesh: THREE.Mesh | null = null;
   private glyphMesh: THREE.Mesh | null = null;
   private spaceObject: THREE.Group | null = null;
@@ -1245,27 +1329,32 @@ export class LevelCutsceneEngine {
     const w = container.clientWidth || window.innerWidth;
     const h = container.clientHeight || window.innerHeight;
 
-    this.renderer = new THREE.WebGLRenderer({
-      antialias: true,
-      powerPreference: 'high-performance',
-    });
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.15;
-    this.renderer.setSize(w, h);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    container.appendChild(this.renderer.domElement);
-
-    this.camera = new THREE.PerspectiveCamera(54, w / h, 0.1, 800);
-    this.scene = new THREE.Scene();
-    this.scene.fog = new THREE.FogExp2(0x05080c, 0.012);
+    this.isSoftwareGl = detectSoftwareWebGL();
+    this.renderer = createStudioRenderer(container, this.isSoftwareGl, 1.15);
+    this.envTex = createStudioEnvironment(this.renderer, 0.08);
     this.textures = createProceduralTextures(this.renderer);
+
+    this.camera = new THREE.PerspectiveCamera(52, w / h, 0.1, 800);
+    this.scene = new THREE.Scene();
+    this.scene.fog = new THREE.FogExp2(0x05080c, 0.015);
+    this.scene.environment = this.envTex;
+    this.scene.environmentIntensity = 0.44;
+
+    if (!this.isSoftwareGl) {
+      this.composerBundle = createStudioComposer(
+        this.renderer,
+        this.scene,
+        this.camera,
+        w,
+        h,
+        0.38,
+        0.48,
+        0.78
+      );
+    }
 
     this.buildSceneByTarget(targetId);
 
-    // Audio setup
     try {
       this.audio.unlock();
       this.audio.setCutsceneDrone(this.cutsceneDef.audioDrone);
@@ -1273,10 +1362,21 @@ export class LevelCutsceneEngine {
       // Audio unlock handled gracefully
     }
 
+    this.renderer.domElement.addEventListener('webglcontextlost', this.onContextLost);
+    this.renderer.domElement.addEventListener('webglcontextrestored', this.onContextRestored);
     window.addEventListener('resize', this.onResize);
-    this.startTime = performance.now();
+    this.lastTime = performance.now();
     this.loop();
   }
+
+  private onContextLost = (e: Event) => {
+    e.preventDefault();
+    this.contextLost = true;
+  };
+
+  private onContextRestored = () => {
+    this.contextLost = false;
+  };
 
   private onResize = () => {
     if (this.isDisposed || !this.container) return;
@@ -1285,14 +1385,96 @@ export class LevelCutsceneEngine {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+    if (this.composerBundle) {
+      this.composerBundle.composer.setSize(w, h);
+      this.composerBundle.bloomPass.resolution.set(w, h);
+    }
   };
 
+  private addStudioLighting(
+    keyHex: number,
+    keyIntensity: number,
+    skyHex: number,
+    groundHex: number,
+    rimHex: number,
+    rimPos: [number, number, number]
+  ) {
+    const hemi = new THREE.HemisphereLight(skyHex, groundHex, 0.65);
+    const key = new THREE.DirectionalLight(keyHex, keyIntensity);
+    key.position.set(18, 34, 22);
+    key.castShadow = !this.isSoftwareGl;
+    const rim = new THREE.PointLight(rimHex, 6.2, 48, 1.5);
+    rim.position.set(rimPos[0], rimPos[1], rimPos[2]);
+    this.scene.add(hemi, key, rim);
+    this.dynamicLights.push({ light: rim, base: 6.2, speed: 3.5, pulse: true });
+  }
+
+  private spawnFeaturedHostile(
+    enemyType: Parameters<typeof buildEnemyModel>[0],
+    x: number,
+    y: number,
+    z: number,
+    yaw: number,
+    scale = 1,
+    bobAmp = 0.04,
+    swayAmp = 0.05
+  ) {
+    const refs = buildEnemyModel(enemyType, this.textures);
+    refs.group.position.set(x, y, z);
+    refs.group.rotation.y = yaw;
+    refs.group.scale.setScalar(scale);
+    this.scene.add(refs.group);
+    this.featuredEnemies.push({
+      refs,
+      tentacles: createTentaclePhysicsState(refs),
+      basePos: new THREE.Vector3(x, y, z),
+      bobAmp,
+      swayAmp,
+    });
+  }
+
+  private createAtmosphericMist(count: number, colorHex: number, center: THREE.Vector3, spread: number) {
+    const geo = new THREE.BufferGeometry();
+    const pos = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      pos[i * 3] = center.x + (Math.random() - 0.5) * spread;
+      pos[i * 3 + 1] = Math.max(0.4, center.y + Math.random() * (spread * 0.25));
+      pos[i * 3 + 2] = center.z + (Math.random() - 0.5) * spread;
+    }
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    const mat = new THREE.PointsMaterial({
+      map: this.textures.smokeSpriteMap,
+      color: colorHex,
+      size: 5.5,
+      transparent: true,
+      opacity: 0.22,
+      depthWrite: false,
+    });
+    this.mistCloud = new THREE.Points(geo, mat);
+    this.scene.add(this.mistCloud);
+  }
+
   private buildSceneByTarget(targetId: CutsceneTargetId) {
-    // Determine level base from string
     const targetStr = String(targetId);
     const isIntro = targetStr.includes('_intro');
 
-    if (targetStr.startsWith('level_01')) {
+    if (targetStr.startsWith('pz_')) {
+      buildPatientZeroCutsceneScene(this.scene, targetId, this.textures, {
+        animatedMeshes: this.animatedMeshes,
+        dynamicLights: this.dynamicLights,
+        createParticles: (count, colorHex, center, range) =>
+          this.createParticles(count, colorHex, center, range),
+        createAtmosphericMist: (count, colorHex, center, spread) =>
+          this.createAtmosphericMist(count, colorHex, center, spread),
+        addStudioLighting: (keyHex, keyIntensity, skyHex, groundHex, rimHex, rimPos) =>
+          this.addStudioLighting(keyHex, keyIntensity, skyHex, groundHex, rimHex, rimPos),
+      });
+      return;
+    }
+
+    if (targetStr === 'cutscene_intro') {
+      this.buildPrologueOrbit();
+    } else if (targetStr.startsWith('level_01')) {
       this.buildLevel1City(isIntro);
     } else if (targetStr.startsWith('level_02')) {
       this.buildLevel2Estates(isIntro);
@@ -1314,6 +1496,8 @@ export class LevelCutsceneEngine {
       this.buildLevel10FinalSignal(isIntro);
     } else if (targetStr.startsWith('level_11')) {
       this.buildLevel11BeyondEarth(isIntro);
+    } else if (targetStr.startsWith('level_12')) {
+      this.buildLevel12Core(isIntro);
     } else if (targetStr === 'ending_secret') {
       this.buildEndingSecret();
     } else {
@@ -1321,102 +1505,99 @@ export class LevelCutsceneEngine {
     }
   }
 
+  private buildPrologueOrbit() {
+    this.scene.background = new THREE.Color(0x010205);
+    this.scene.fog = new THREE.FogExp2(0x020307, 0.004);
+    this.addStudioLighting(0xfff1dc, 2.6, 0x3b82f6, 0x090507, 0xf97316, [12, 8, -12]);
+
+    const earth = new THREE.Mesh(
+      new THREE.SphereGeometry(22, 42, 32),
+      new THREE.MeshStandardMaterial({
+        color: 0x0b3a66,
+        emissive: 0x991b1b,
+        emissiveIntensity: 0.48,
+        roughness: 0.55,
+        metalness: 0.15,
+      })
+    );
+    earth.position.set(0, -14, -36);
+    this.scene.add(earth);
+    this.animatedMeshes.push({ mesh: earth, rotSpeed: new THREE.Vector3(0, 0.04, 0) });
+
+    for (let i = 0; i < 4; i++) {
+      const meteor = new THREE.Mesh(
+        new THREE.IcosahedronGeometry(0.9 + i * 0.25, 1),
+        new THREE.MeshStandardMaterial({
+          color: 0x291814,
+          emissive: 0xff5a14,
+          emissiveIntensity: 1.8,
+          roughness: 0.7,
+        })
+      );
+      meteor.position.set(-14 + i * 9, 8 - i * 2, -16 - i * 4);
+      this.scene.add(meteor);
+      this.animatedMeshes.push({
+        mesh: meteor,
+        rotSpeed: new THREE.Vector3(0.4, 0.7, 0.2),
+        floatSpeed: 1.5,
+      });
+    }
+    this.createParticles(160, 0xff7722, new THREE.Vector3(0, 4, -22), 50);
+  }
+
   // LEVEL 1: RUINED FALLEN CITY BOULEVARD
   private buildLevel1City(isIntro = false) {
     this.scene.background = new THREE.Color(0x03060a);
-    this.scene.fog = new THREE.FogExp2(0x04080e, isIntro ? 0.018 : 0.014);
+    this.scene.fog = new THREE.FogExp2(0x05080f, isIntro ? 0.02 : 0.016);
+    this.addStudioLighting(0x7cb6ff, 1.5, 0x2c4260, 0x16090b, 0xff5a14, [-3, 4.2, -11]);
 
-    const ambient = new THREE.AmbientLight(0x0b1522, 1.2);
-    this.scene.add(ambient);
-
-    const moonLight = new THREE.DirectionalLight(0x38bdf8, 1.8);
-    moonLight.position.set(20, 45, 30);
-    this.scene.add(moonLight);
-
-    // Ground road
-    const groundGeo = new THREE.PlaneGeometry(160, 160);
     const groundMat = new THREE.MeshStandardMaterial({
-      color: 0x11161d,
-      roughness: 0.94,
-      metalness: 0.02,
-      map: this.textures.concreteMap,
+      color: 0x141820,
+      map: this.textures.asphaltMap,
+      normalMap: this.textures.asphaltNormal,
+      roughnessMap: this.textures.asphaltRoughness,
+      roughness: 0.78,
+      metalness: 0.05,
     });
-    const ground = new THREE.Mesh(groundGeo, groundMat);
+    const ground = new THREE.Mesh(new THREE.PlaneGeometry(160, 160), groundMat);
     ground.rotation.x = -Math.PI / 2;
+    ground.receiveShadow = true;
     this.scene.add(ground);
 
-    // City Buildings
-    for (let i = 0; i < 18; i++) {
-      const bh = 30 + Math.random() * 50;
-      const bw = 10 + Math.random() * 12;
-      const bGeo = new THREE.BoxGeometry(bw, bh, bw);
-      const bMat = new THREE.MeshStandardMaterial({
-        color: 0x090e15,
-        roughness: 0.8,
-        metalness: 0.3,
-      });
-      const bMesh = new THREE.Mesh(bGeo, bMat);
-      const side = i % 2 === 0 ? 1 : -1;
-      const x = side * (16 + Math.random() * 25);
-      const z = -60 + i * 8;
-      bMesh.position.set(x, bh / 2, z);
-      this.scene.add(bMesh);
+    const skyMats = createSkyscraperMaterials(this.textures);
+    [
+      [-24, -14, 16, 44, 16, true],
+      [24, -18, 16, 52, 16, false],
+      [-26, -54, 18, 60, 18, true],
+      [25, -58, 18, 56, 18, true],
+    ].forEach(([bx, bz, bw, bh, bd, inf], idx) => {
+      const tower = buildRealisticSkyscraper(skyMats, bw as number, bh as number, bd as number, idx + 3, inf as boolean);
+      tower.position.set(bx as number, -0.1, bz as number);
+      this.scene.add(tower);
+    });
 
-      // Broken glowing window panels
-      if (Math.random() > 0.4) {
-        const winGeo = new THREE.PlaneGeometry(bw * 0.7, bh * 0.4);
-        const winMat = new THREE.MeshBasicMaterial({
-          color: Math.random() > 0.5 ? 0xef4444 : 0x0284c7,
-          transparent: true,
-          opacity: 0.35,
-        });
-        const winMesh = new THREE.Mesh(winGeo, winMat);
-        winMesh.position.set(x - side * (bw / 2 + 0.1), bh * 0.4, z);
-        winMesh.rotation.y = side > 0 ? -Math.PI / 2 : Math.PI / 2;
-        this.scene.add(winMesh);
-      }
-    }
+    this.scene.add(buildInfectedVehicle(this.textures, -4.5, -10, 0.42, true));
+    this.scene.add(buildInfectedVehicle(this.textures, 5.2, -22, -0.32, false));
 
-    // Crashed APC Vehicle
-    const apcGroup = new THREE.Group();
-    const apcBody = new THREE.Mesh(
-      new THREE.BoxGeometry(6, 3, 11),
-      new THREE.MeshStandardMaterial({ color: 0x182026, metalness: 0.7, roughness: 0.5 })
-    );
-    apcBody.position.y = 1.6;
-    apcGroup.add(apcBody);
-    apcGroup.position.set(-3, 0, -12);
-    apcGroup.rotation.y = 0.35;
-    apcGroup.rotation.z = 0.08;
-    this.scene.add(apcGroup);
+    // Feature hostile: The Scrapper patrolling ahead in the smoke
+    this.spawnFeaturedHostile('scrapper', 1.6, 0, -16, -0.35, 1.05, 0.05, 0.08);
 
-    // Fire Light on crashed APC
-    const fireLight = new THREE.PointLight(0xff6600, 4.5, 30);
-    fireLight.position.set(-2, 2.5, -11);
+    const fireLight = new THREE.PointLight(0xff6600, 5.5, 28, 1.5);
+    fireLight.position.set(-4.2, 2.5, -10);
     this.scene.add(fireLight);
-    this.dynamicLights.push({ light: fireLight, base: 4.5, speed: 18, pulse: true });
+    this.dynamicLights.push({ light: fireLight, base: 5.5, speed: 16, pulse: true });
 
-    // Distant warning beacon (Silent Estates)
-    const estatesBeacon = new THREE.PointLight(0x22c55e, 5.0, 90);
-    estatesBeacon.position.set(12, 18, -90);
-    this.scene.add(estatesBeacon);
-    this.dynamicLights.push({ light: estatesBeacon, base: 5.0, speed: 4, pulse: true });
-
-    // Embers Particles
-    this.createParticles(120, 0xff7722, new THREE.Vector3(0, 5, -20), 40);
+    this.createParticles(130, 0xff7722, new THREE.Vector3(0, 5, -18), 38);
+    this.createAtmosphericMist(24, 0x1e293b, new THREE.Vector3(0, 1.2, -16), 36);
   }
 
   // LEVEL 2: THE SILENT ESTATES (Abandoned luxury villas)
   private buildLevel2Estates(isIntro = false) {
     this.scene.background = new THREE.Color(0x020508);
-    this.scene.fog = new THREE.FogExp2(0x03060a, isIntro ? 0.02 : 0.016);
-
-    const ambient = new THREE.AmbientLight(0x0c131a, 1.0);
-    this.scene.add(ambient);
-
-    const moon = new THREE.DirectionalLight(0x60a5fa, 1.4);
-    moon.position.set(-15, 30, 20);
-    this.scene.add(moon);
+    this.scene.fog = new THREE.FogExp2(0x03060a, isIntro ? 0.022 : 0.017);
+    this.addStudioLighting(0x7cc4fa, 1.5, 0x1e293b, 0x12080a, 0xef4444, [0, 3.2, -5.5]);
+    this.spawnFeaturedHostile('crawler', -2.8, 0.55, -10.5, 0.4, 1.05, 0.04, 0.06);
+    this.createAtmosphericMist(20, 0x1e293b, new THREE.Vector3(0, 1.4, -12), 28);
 
     // Villa terrace & cantilevered balcony
     const terraceGeo = new THREE.BoxGeometry(32, 1, 24);
@@ -1501,9 +1682,9 @@ export class LevelCutsceneEngine {
   private buildLevel3Mall(isIntro = false) {
     this.scene.background = new THREE.Color(0x010306);
     this.scene.fog = new THREE.FogExp2(0x020509, isIntro ? 0.024 : 0.02);
-
-    const ambient = new THREE.AmbientLight(0x08101a, 1.2);
-    this.scene.add(ambient);
+    this.addStudioLighting(0x38bdf8, 1.45, 0x0f172a, 0x110608, 0xef4444, [0, 4.5, -2.5]);
+    this.spawnFeaturedHostile('watcher', 3.4, 0.2, -8.5, -0.35, 1.0, 0.05, 0.04);
+    this.createAtmosphericMist(16, 0x0f172a, new THREE.Vector3(0, 1.6, -4), 22);
 
     // Bunker Room Enclosure
     const room = new THREE.Mesh(
@@ -1563,13 +1744,9 @@ export class LevelCutsceneEngine {
   private buildLevel4Construction(isIntro = false) {
     this.scene.background = new THREE.Color(0x020408);
     this.scene.fog = new THREE.FogExp2(0x040810, isIntro ? 0.018 : 0.015);
-
-    const ambient = new THREE.AmbientLight(0x0c1622, 1.0);
-    this.scene.add(ambient);
-
-    const dirLight = new THREE.DirectionalLight(0xf59e0b, 1.5);
-    dirLight.position.set(15, 30, -10);
-    this.scene.add(dirLight);
+    this.addStudioLighting(0xf59e0b, 1.65, 0x334155, 0x0c0e14, 0xef4444, [0, 2.5, -6]);
+    this.spawnFeaturedHostile('hunter', -2.6, 0.65, -8.5, 0.35, 1.05, 0.05, 0.07);
+    this.createAtmosphericMist(22, 0x1e293b, new THREE.Vector3(0, 2.2, -8), 30);
 
     // Steel Superstructure Girders
     const girderMat = new THREE.MeshStandardMaterial({
@@ -1620,9 +1797,9 @@ export class LevelCutsceneEngine {
   private buildLevel5Underground(isIntro = false) {
     this.scene.background = new THREE.Color(0x020305);
     this.scene.fog = new THREE.FogExp2(0x030508, isIntro ? 0.025 : 0.022);
-
-    const ambient = new THREE.AmbientLight(0x0d1217, 0.8);
-    this.scene.add(ambient);
+    this.addStudioLighting(0xf97316, 1.45, 0x1e293b, 0x1c0805, 0x06b6d4, [2.5, 3.0, -4]);
+    this.spawnFeaturedHostile('forgemaster', -1.8, 0.25, -13.5, 0.2, 0.95, 0.04, 0.04);
+    this.createAtmosphericMist(20, 0x261510, new THREE.Vector3(0, 1.5, -14), 26);
 
     // Tunnel Tube
     const tunnel = new THREE.Mesh(
@@ -1669,9 +1846,9 @@ export class LevelCutsceneEngine {
   private buildLevel6Lab(isIntro = false) {
     this.scene.background = new THREE.Color(0x010306);
     this.scene.fog = new THREE.FogExp2(0x020509, isIntro ? 0.024 : 0.02);
-
-    const ambient = new THREE.AmbientLight(0x081522, 1.2);
-    this.scene.add(ambient);
+    this.addStudioLighting(0x93c5fd, 1.55, 0x1e293b, 0x090b10, 0xef4444, [0, 3.8, -8]);
+    this.spawnFeaturedHostile('sentinel', 2.4, 0.1, -9.5, -0.35, 1.0, 0.04, 0.05);
+    this.createAtmosphericMist(18, 0x0e1d2f, new THREE.Vector3(0, 1.5, -6), 24);
 
     // High security laboratory walls
     const labRoom = new THREE.Mesh(
@@ -1729,13 +1906,9 @@ export class LevelCutsceneEngine {
   private buildLevel7Graveyard(isIntro = false) {
     this.scene.background = new THREE.Color(0x020406);
     this.scene.fog = new THREE.FogExp2(0x03060a, isIntro ? 0.02 : 0.016);
-
-    const ambient = new THREE.AmbientLight(0x0a1017, 1.0);
-    this.scene.add(ambient);
-
-    const stormLight = new THREE.DirectionalLight(0x64748b, 1.4);
-    stormLight.position.set(-20, 35, 10);
-    this.scene.add(stormLight);
+    this.addStudioLighting(0x94a3b8, 1.55, 0x1e293b, 0x0b1017, 0xef4444, [0, 4.5, -7]);
+    this.spawnFeaturedHostile('drowned_machine', 3.2, 0.0, -11.0, -0.4, 0.95, 0.05, 0.05);
+    this.createAtmosphericMist(24, 0x13202d, new THREE.Vector3(0, 1.2, -10), 34);
 
     // Mud & Scorched Ground
     const ground = new THREE.Mesh(
@@ -1780,9 +1953,9 @@ export class LevelCutsceneEngine {
   private buildLevel8GroundZero(isIntro = false) {
     this.scene.background = new THREE.Color(0x030306);
     this.scene.fog = new THREE.FogExp2(0x050409, isIntro ? 0.018 : 0.015);
-
-    const ambient = new THREE.AmbientLight(0x130e1c, 1.0);
-    this.scene.add(ambient);
+    this.addStudioLighting(0xfda4af, 1.5, 0x2e1065, 0x140509, 0xff0033, [0, 7, -14]);
+    this.spawnFeaturedHostile('guardian', -3.0, 0.1, -12.0, 0.25, 0.9, 0.05, 0.06);
+    this.createAtmosphericMist(24, 0x220c18, new THREE.Vector3(0, 2.0, -14), 36);
 
     // Obsidian Spires
     for (let i = 0; i < 14; i++) {
@@ -1838,9 +2011,9 @@ export class LevelCutsceneEngine {
   private buildLevel9Titanforged(isIntro = false) {
     this.scene.background = new THREE.Color(0x020408);
     this.scene.fog = new THREE.FogExp2(0x040812, isIntro ? 0.016 : 0.014);
-
-    const ambient = new THREE.AmbientLight(0x0d1726, 1.2);
-    this.scene.add(ambient);
+    this.addStudioLighting(0x93c5fd, 1.65, 0x1e293b, 0x11070a, 0x38bdf8, [0, 7, -10]);
+    this.spawnFeaturedHostile('titanforged', 0, 0.1, -12.5, 0.15, 0.85, 0.05, 0.04);
+    this.createAtmosphericMist(22, 0x162235, new THREE.Vector3(0, 1.8, -11), 32);
 
     // Collapsed Titan Mech Body
     const collapsedTitan = new THREE.Mesh(
@@ -1884,9 +2057,9 @@ export class LevelCutsceneEngine {
   private buildLevel10FinalSignal(isIntro = false) {
     this.scene.background = new THREE.Color(0x010204);
     this.scene.fog = new THREE.FogExp2(0x020408, isIntro ? 0.015 : 0.012);
-
-    const ambient = new THREE.AmbientLight(0x081320, 1.0);
-    this.scene.add(ambient);
+    this.addStudioLighting(0xe0f2fe, 1.6, 0x1e293b, 0x090d14, 0x38bdf8, [0, 14, -15]);
+    this.spawnFeaturedHostile('helios_unit', -3.6, 0.1, -12.0, 0.3, 0.95, 0.04, 0.05);
+    this.createAtmosphericMist(24, 0x1e293b, new THREE.Vector3(0, 3.0, -18), 40);
 
     // Dish Support Gantry
     const pylon = new THREE.Mesh(
@@ -1931,13 +2104,8 @@ export class LevelCutsceneEngine {
   private buildLevel11BeyondEarth(isIntro = false) {
     this.scene.background = new THREE.Color(0x000102);
     this.scene.fog = new THREE.FogExp2(0x000204, 0.005);
-
-    const ambient = new THREE.AmbientLight(0x081320, 1.2);
-    this.scene.add(ambient);
-
-    const sun = new THREE.DirectionalLight(0xffffff, 2.4);
-    sun.position.set(40, 30, 20);
-    this.scene.add(sun);
+    this.addStudioLighting(0xffffff, 2.4, 0x38bdf8, 0x060b16, 0x8b5cf6, [0, 3, -10]);
+    this.spawnFeaturedHostile('void_walker', 2.8, 0.6, -11.5, -0.35, 0.95, 0.12, 0.08);
 
     // Planet Earth curved sphere below
     const earth = new THREE.Mesh(
@@ -2058,48 +2226,95 @@ export class LevelCutsceneEngine {
     this.createParticles(200, 0x8b5cf6, new THREE.Vector3(0, 0, -80), 90);
   }
 
+  // LEVEL 12: THE BEGINNING (Subterranean Anchor Core & Master Spire)
+  private buildLevel12Core(isIntro = false) {
+    this.scene.background = new THREE.Color(0x030206);
+    this.scene.fog = new THREE.FogExp2(0x06030b, isIntro ? 0.022 : 0.017);
+    this.addStudioLighting(0xfca5a5, 1.6, 0x2e1065, 0x1a0408, 0xef4444, [0, 8, -14]);
+
+    const floor = new THREE.Mesh(
+      new THREE.PlaneGeometry(120, 120),
+      new THREE.MeshStandardMaterial({
+        color: 0x120e17,
+        map: this.textures.metalPlateMap,
+        normalMap: this.textures.metalNormal,
+        metalness: 0.72,
+        roughness: 0.38,
+      })
+    );
+    floor.rotation.x = -Math.PI / 2;
+    this.scene.add(floor);
+
+    // Geometric non-human obsidian & crimson spire
+    const spireMat = new THREE.MeshStandardMaterial({
+      color: 0x140d1c,
+      metalness: 0.9,
+      roughness: 0.2,
+      emissive: 0x991b1b,
+      emissiveIntensity: 0.65,
+    });
+    const spire = new THREE.Mesh(new THREE.CylinderGeometry(1.4, 4.2, 34, 6), spireMat);
+    spire.position.set(0, 17, -18);
+    this.scene.add(spire);
+
+    const relicCore = new THREE.Mesh(
+      new THREE.OctahedronGeometry(2.6, 1),
+      new THREE.MeshStandardMaterial({
+        color: 0xef4444,
+        emissive: 0xff1e3c,
+        emissiveIntensity: 2.2,
+        roughness: 0.15,
+        metalness: 0.4,
+      })
+    );
+    relicCore.position.set(0, 5.5, -14);
+    this.scene.add(relicCore);
+    this.animatedMeshes.push({ mesh: relicCore, rotSpeed: new THREE.Vector3(0.3, 0.5, 0.2), floatSpeed: 2.2 });
+
+    this.spawnFeaturedHostile('origin', 0, 0, -10.5, 0, 0.9, 0.06, 0.07);
+    this.createParticles(160, 0xf43f5e, new THREE.Vector3(0, 8, -16), 36);
+    this.createAtmosphericMist(22, 0x2e1065, new THREE.Vector3(0, 1.5, -12), 30);
+  }
+
   // REGULAR ENDING: THE LAST SIGNAL (Dawn over Earth)
   private buildEndingRegular() {
     this.scene.background = new THREE.Color(0x060c14);
     this.scene.fog = new THREE.FogExp2(0x0a1420, 0.01);
+    this.addStudioLighting(0xfbbf24, 2.8, 0x7dd3fc, 0x131d2b, 0x38bdf8, [0, 6, -15]);
 
-    const ambient = new THREE.AmbientLight(0x1a2634, 1.4);
-    this.scene.add(ambient);
-
-    // Warm Golden Morning Sun breaking through clouds
-    const sunLight = new THREE.DirectionalLight(0xf59e0b, 2.8);
-    sunLight.position.set(30, 25, 20);
-    this.scene.add(sunLight);
-
-    // City Skyline under morning sky
-    for (let i = 0; i < 20; i++) {
-      const bh = 25 + Math.random() * 40;
-      const bw = 8 + Math.random() * 10;
-      const bMesh = new THREE.Mesh(
-        new THREE.BoxGeometry(bw, bh, bw),
-        new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.7 })
+    const skyMats = createSkyscraperMaterials(this.textures);
+    for (let i = 0; i < 12; i++) {
+      const tower = buildRealisticSkyscraper(
+        skyMats,
+        9 + (i % 3) * 3,
+        24 + (i % 5) * 9,
+        10,
+        i + 40,
+        false
       );
-      const x = (i - 10) * 11;
-      const z = -45 - Math.random() * 25;
-      bMesh.position.set(x, bh / 2, z);
-      this.scene.add(bMesh);
+      tower.position.set((i - 5.5) * 13, 0, -45 - (i % 3) * 14);
+      this.scene.add(tower);
     }
 
-    // Peaceful Earth below
     const ground = new THREE.Mesh(
       new THREE.PlaneGeometry(160, 160),
-      new THREE.MeshStandardMaterial({ color: 0x111e2e, roughness: 0.85 })
+      new THREE.MeshStandardMaterial({
+        color: 0x111e2e,
+        map: this.textures.asphaltMap,
+        normalMap: this.textures.asphaltNormal,
+        roughness: 0.72,
+      })
     );
     ground.rotation.x = -Math.PI / 2;
     this.scene.add(ground);
 
-    // Blue spire energy dissipating
-    const spireLight = new THREE.PointLight(0x38bdf8, 3.5, 30);
+    const spireLight = new THREE.PointLight(0x38bdf8, 4.2, 34);
     spireLight.position.set(0, 6, -15);
     this.scene.add(spireLight);
-    this.dynamicLights.push({ light: spireLight, base: 3.5, speed: 2, pulse: true });
+    this.dynamicLights.push({ light: spireLight, base: 4.2, speed: 2, pulse: true });
 
-    this.createParticles(120, 0xfde047, new THREE.Vector3(0, 10, -25), 45);
+    this.createParticles(140, 0xfde047, new THREE.Vector3(0, 10, -25), 45);
+    this.createAtmosphericMist(18, 0x94a3b8, new THREE.Vector3(0, 2.5, -24), 45);
   }
 
   private createParticles(count: number, colorHex: number, center: THREE.Vector3, range: number) {
@@ -2107,16 +2322,18 @@ export class LevelCutsceneEngine {
     const pos = new Float32Array(count * 3);
     for (let i = 0; i < count; i++) {
       pos[i * 3 + 0] = center.x + (Math.random() - 0.5) * range;
-      pos[i * 3 + 1] = center.y + (Math.random() - 0.5) * (range * 0.6);
+      pos[i * 3 + 1] = Math.max(0.3, center.y + (Math.random() - 0.5) * (range * 0.6));
       pos[i * 3 + 2] = center.z + (Math.random() - 0.5) * range;
     }
     geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     const mat = new THREE.PointsMaterial({
+      map: this.textures.fireSpriteMap,
       color: colorHex,
-      size: 0.35,
+      size: 0.42,
       transparent: true,
-      opacity: 0.8,
+      opacity: 0.82,
       blending: THREE.AdditiveBlending,
+      depthWrite: false,
     });
     this.particleCloud = new THREE.Points(geo, mat);
     this.scene.add(this.particleCloud);
@@ -2124,69 +2341,85 @@ export class LevelCutsceneEngine {
 
   private updateCameraPath(t: number, totalDur: number) {
     const p = Math.min(1.0, Math.max(0.0, t / totalDur));
+    const smoothP = p * p * (3 - 2 * p);
     const isIntro = this.cutsceneDef.kind === 'intro';
 
     if (isIntro) {
-      // Intro camera: starts high/wide in the environment, swoops down and dollies toward the player spawn zone
-      const camY = 9.0 * (1.0 - p) + 1.8 * p;
-      const camZ = -28 * (1.0 - p) + 14 * p;
-      const camX = Math.sin(p * Math.PI) * 4.0;
-      this.camera.position.set(camX, camY, camZ);
-      this.camera.lookAt(0, 1.7, camZ - 12);
+      const camY = THREE.MathUtils.lerp(8.2, 2.1, smoothP);
+      const camZ = THREE.MathUtils.lerp(-24, 11, smoothP);
+      const camX = Math.sin(smoothP * Math.PI) * 3.6;
+      _lvCamPos.set(camX, camY, camZ);
+      _lvLookAt.set(0, 1.7, camZ - 13);
     } else {
-      // Outro camera: dramatic cinematic dolly pulling away or rising into the air
-      const targetZ = this.cutsceneDef.id === 'ending_secret' ? -50 * p : -15 * p;
-      const camY = 3.5 + Math.sin(p * Math.PI) * 1.5;
-      const camX = Math.sin(p * 2.0) * 1.8;
-      this.camera.position.set(camX, camY, 14 - p * 8);
-      this.camera.lookAt(0, 2.5 + Math.sin(p * 1.5) * 1.0, targetZ - 10);
+      const targetZ = this.cutsceneDef.id === 'ending_secret' ? -45 * smoothP : -14 * smoothP;
+      const camY = 3.2 + Math.sin(smoothP * Math.PI) * 1.4;
+      const camX = Math.sin(smoothP * 2.1) * 2.1;
+      _lvCamPos.set(camX, camY, 13.5 - smoothP * 7.5);
+      _lvLookAt.set(0, 2.4 + Math.sin(smoothP * 1.4) * 0.9, targetZ - 10);
     }
+
+    this.camera.position.copy(_lvCamPos);
+    this.camera.lookAt(_lvLookAt);
   }
 
   private loop = () => {
     if (this.isDisposed) return;
-    this.animFrameId = requestAnimationFrame(this.loop);
 
     const now = performance.now();
-    this.elapsed = (now - this.startTime) / 1000;
+    const dt = Math.min(0.05, (now - this.lastTime) / 1000);
+    this.lastTime = now;
+    this.elapsed += dt;
     const total = this.cutsceneDef.totalDuration;
 
-    // Check completion
-    if (this.elapsed >= total) {
+    if (this.elapsed >= total && !this.completed) {
+      this.completed = true;
+      this.audio.setCutsceneDrone('normal');
       this.onComplete();
-      this.dispose();
       return;
     }
 
-    // Dynamic light pulsing
     for (const d of this.dynamicLights) {
       if (d.pulse) {
-        const factor = 1.0 + Math.sin(this.elapsed * d.speed) * 0.45;
+        const factor = 1.0 + Math.sin(this.elapsed * d.speed) * 0.42;
         d.light.intensity = d.base * factor;
       }
     }
 
-    // Animated meshes rotation & float
     for (const m of this.animatedMeshes) {
       if (m.rotSpeed) {
-        m.mesh.rotation.x += m.rotSpeed.x * 0.016;
-        m.mesh.rotation.y += m.rotSpeed.y * 0.016;
-        m.mesh.rotation.z += m.rotSpeed.z * 0.016;
+        m.mesh.rotation.x += m.rotSpeed.x * dt;
+        m.mesh.rotation.y += m.rotSpeed.y * dt;
+        m.mesh.rotation.z += m.rotSpeed.z * dt;
       }
       if (m.floatSpeed) {
-        m.mesh.position.y += Math.sin(this.elapsed * m.floatSpeed) * 0.008;
+        if (m.baseY === undefined) m.baseY = m.mesh.position.y;
+        m.mesh.position.y = m.baseY + Math.sin(this.elapsed * m.floatSpeed) * 0.35;
       }
     }
 
-    // Particles gentle drift
-    if (this.particleCloud) {
-      this.particleCloud.rotation.y += 0.001;
+    for (const fe of this.featuredEnemies) {
+      fe.refs.group.position.y = fe.basePos.y + Math.sin(this.elapsed * 2.4) * fe.bobAmp;
+      fe.refs.group.rotation.z = Math.sin(this.elapsed * 1.7) * fe.swayAmp;
+      updateMonsterTentacles(fe.refs, fe.tentacles, {
+        dt,
+        time: this.elapsed,
+        enemyType: 'titan',
+        aiState: 'SEARCH',
+        moveSpeed: 0.6,
+        turnRate: 0,
+        distToCam: 10,
+      });
     }
 
-    // Camera animation
+    if (this.particleCloud) {
+      this.particleCloud.rotation.y += 0.045 * dt;
+    }
+    if (this.mistCloud) {
+      this.mistCloud.rotation.y -= 0.025 * dt;
+    }
+
     this.updateCameraPath(this.elapsed, total);
 
-    // Process dialogue cues & audio SFX
     let activeDialogue: { speaker: string; text: string } | null = null;
     for (let i = 0; i < this.cutsceneDef.dialogue.length; i++) {
       const cue = this.cutsceneDef.dialogue[i];
@@ -2199,7 +2432,6 @@ export class LevelCutsceneEngine {
       }
     }
 
-    // Fade and Statement timing
     const statementStartTime = total * 0.62;
     const isStatementActive = this.elapsed >= statementStartTime;
 
@@ -2229,7 +2461,27 @@ export class LevelCutsceneEngine {
       cinemaBarsOpacity: 1.0,
     });
 
-    this.renderer.render(this.scene, this.camera);
+    if (!this.contextLost) {
+      if (!this.isSoftwareGl && this.composerBundle) {
+        this.composerBundle.composer.render();
+      } else {
+        this.renderer.render(this.scene, this.camera);
+      }
+    }
+
+    if (this.isSoftwareGl) {
+      scheduleAfterDraw(
+        this.renderer,
+        () => this.isDisposed,
+        (id) => {
+          this.animFrameId = id;
+        },
+        this.loop,
+        60
+      );
+    } else {
+      this.animFrameId = requestAnimationFrame(this.loop);
+    }
   };
 
   private playSfx(sfx?: string) {
@@ -2264,6 +2516,9 @@ export class LevelCutsceneEngine {
   }
 
   public skip() {
+    if (this.completed) return;
+    this.completed = true;
+    this.audio.setCutsceneDrone('normal');
     this.onComplete();
     this.dispose();
   }
@@ -2272,9 +2527,16 @@ export class LevelCutsceneEngine {
     if (this.isDisposed) return;
     this.isDisposed = true;
     cancelAnimationFrame(this.animFrameId);
+    window.clearTimeout(this.animFrameId);
     window.removeEventListener('resize', this.onResize);
+    this.renderer.domElement.removeEventListener('webglcontextlost', this.onContextLost);
+    this.renderer.domElement.removeEventListener('webglcontextrestored', this.onContextRestored);
 
     try {
+      disposeSceneResources(this.scene);
+      this.textures.dispose();
+      this.envTex.dispose();
+      this.composerBundle?.dispose();
       this.renderer.dispose();
       if (this.renderer.domElement.parentElement) {
         this.renderer.domElement.parentElement.removeChild(this.renderer.domElement);

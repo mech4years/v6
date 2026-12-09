@@ -91,7 +91,9 @@ export type InteractableKind =
   | 'pump_switch'
   | 'ending_console'
   | 'educational_scan'
-  | 'npc_ally';
+  | 'npc_ally'
+  | 'pz_sample_pod'
+  | 'biomass_node';
 
 export interface InteractableObject {
   id: string;

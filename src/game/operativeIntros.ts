@@ -195,6 +195,21 @@ export const OPERATIVE_INTRO_SPECS: Record<CharacterId, OperativeIntroSpec> = {
       { atSec: 4.4, caption: 'ZERO – EXPERIMENTAL OPERATIVE // CONTAINMENT SEVERED', cue: 'gunshot' },
     ],
   },
+  patient_zero: {
+    charId: 'patient_zero',
+    title: 'PATIENT ZERO',
+    classification: 'DANIEL VANCE – FIRST INFECTED HOST',
+    durationSec: 7.2,
+    environmentKind: 'corridor',
+    fogColor: 0x14040a,
+    accentHex: 0xe11d48,
+    beats: [
+      { atSec: 0.4, caption: 'AETHER CONTAINMENT LAB // PRE-OUTBREAK DAY 0' },
+      { atSec: 2.1, caption: 'Crimson meteoric spores fracture the canister seal inside Bay A.', cue: 'stealth' },
+      { atSec: 4.2, caption: 'Bioluminescent veins erupt across Daniel Vance’s arms as the Hive awakens.', cue: 'ability' },
+      { atSec: 5.8, caption: 'PATIENT ZERO // FIRST INFECTED — SPREAD THE OUTBREAK', cue: 'ability' },
+    ],
+  },
 };
 
 export function getOperativeIntroSpec(charId: CharacterId): OperativeIntroSpec {

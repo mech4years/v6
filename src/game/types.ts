@@ -10,7 +10,8 @@ export type CharacterId =
   | 'brute'
   | 'nyx'
   | 'zero'
-  | 'god';
+  | 'god'
+  | 'patient_zero';
 
 export type WeaponId =
   | 'assault_rifle'
@@ -44,7 +45,12 @@ export type EnemyType =
   | 'void_walker'
   | 'harvester'
   | 'origin'
-  | 'the_former';
+  | 'the_former'
+  | 'human_civilian'
+  | 'human_scientist'
+  | 'human_guard'
+  | 'human_heavy'
+  | 'human_commander';
 
 export type Difficulty = 'survivor' | 'tactical' | 'nightmare';
 
@@ -91,14 +97,55 @@ export type CutsceneTargetId =
   | 'level_10'
   | 'level_11'
   | 'level_12'
-  // Endings
+  // Endings & Transformation Cinematics
   | 'ending_regular'
-  | 'ending_secret';
+  | 'ending_secret'
+  | 'body_infected'
+  // Patient Zero ("First Infected") Campaign Cinematics
+  | 'pz_prologue'
+  | 'pz_01_intro'
+  | 'pz_02_intro'
+  | 'pz_03_intro'
+  | 'pz_04_intro'
+  | 'pz_05_intro'
+  | 'pz_06_intro'
+  | 'pz_07_intro'
+  | 'pz_08_intro'
+  | 'pz_09_intro'
+  | 'pz_10_intro'
+  | 'pz_11_intro'
+  | 'pz_12_intro'
+  | 'pz_01_outro'
+  | 'pz_02_outro'
+  | 'pz_03_outro'
+  | 'pz_04_outro'
+  | 'pz_05_outro'
+  | 'pz_06_outro'
+  | 'pz_07_outro'
+  | 'pz_08_outro'
+  | 'pz_09_outro'
+  | 'pz_10_outro'
+  | 'pz_11_outro'
+  | 'pz_12_outro'
+  | 'pz_01'
+  | 'pz_02'
+  | 'pz_03'
+  | 'pz_04'
+  | 'pz_05'
+  | 'pz_06'
+  | 'pz_07'
+  | 'pz_08'
+  | 'pz_09'
+  | 'pz_10'
+  | 'pz_11'
+  | 'pz_12'
+  | 'pz_ending';
 
 export type GameScreen =
   | 'cutscene'
   | 'operative_intro'
   | 'level_cutscene'
+  | 'body_infected'
   | 'menu'
   | 'characters'
   | 'missions'
@@ -327,6 +374,8 @@ export interface MissionDef {
   secretCount: number;
   docCount: number;
   isBonusArena?: boolean;
+  campaignMode?: 'vanguard' | 'patient_zero';
+  infectedQuota?: number;
 }
 
 export interface FactionDef {
@@ -486,6 +535,19 @@ export interface CampaignState {
   minForgeHits?: number;
   cinematicsViewedIds?: string[];
   discoveredEducationIds: string[];
+  discoveredInfectionIds?: string[];
+  activeCampaignMode?: 'vanguard' | 'patient_zero';
+  pzUnlockedLevel?: number;
+  pzCompletedMissionIds?: string[];
+  pzUnlockAllChapters?: boolean;
+  pzBiomassCores?: number;
+  pzTotalInfected?: number;
+  pzMutations?: {
+    clawLevel: number;
+    sporeLevel: number;
+    stealthLevel: number;
+    hordeLevel: number;
+  };
 }
 
 export interface ChapterStats {
@@ -612,6 +674,8 @@ export interface HudSnapshot {
   heartbeatIntensity: number;
   heartbeatPulse: number;
   lastHeartbeatAt: number;
+  heartbeatHealthStress?: number;
+  heartbeatThreatStress?: number;
   nearestThreatDistance: number | null;
   proximityThreatDetected: boolean;
   proximityThreatIntensity: number;
@@ -645,6 +709,25 @@ export interface HudSnapshot {
   armourBanner?: ArmourBreakBanner | null;
   bodyArmourLost?: boolean;
   thirdPersonView?: boolean;
+  isPatientZeroMode?: boolean;
+  infectedCount?: number;
+  infectedQuota?: number;
+  alliedHordeCount?: number;
+  stealthState?: 'HIDDEN' | 'CAUTIOUS' | 'SPOTTED' | 'HUNTED';
+  stealthVisibility?: number;
+  ambushReady?: boolean;
+  sporeCharges?: number;
+  sporeMaxCharges?: number;
+  sporeCooldownRemaining?: number;
+  sporeCooldownTotal?: number;
+  predatorSenseActive?: boolean;
+  biomassCores?: number;
+  mutationStage?: 'HUMAN' | 'EARLY_MUTATION' | 'CARRIER' | 'APEX_HIVE';
+  pzChapterNumber?: number;
+  pzAssimilationPercent?: number;
+  pzTierTitle?: string;
+  pzTierSubtitle?: string;
+  pzHudVeinAlpha?: number;
 }
 
 export type ArmourPieceId =

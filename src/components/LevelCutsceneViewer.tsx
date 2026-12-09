@@ -1,17 +1,20 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Atom, BookOpen, Radio, SkipForward, Sparkles, Users, Volume2, VolumeX } from 'lucide-react';
+import { Atom, Sparkles } from 'lucide-react';
 import { HorrorAudioEngine } from '../game/audio';
 import { EDUCATIONAL_BY_ID } from '../game/educationData';
-import { CutsceneTargetId } from '../game/types';
+import { CharacterId, CutsceneTargetId } from '../game/types';
 import {
   CutsceneViewerState,
   LevelCutsceneEngine,
   LEVEL_CUTSCENE_DEFS,
 } from '../game/levelCutscenes';
+import { BodyInfectedCutscene } from './BodyInfectedCutscene';
+import { CinemaHudDock } from './CinemaHudDock';
 import { EducationalDiagram } from './EducationalDiagram';
 
 interface Props {
   targetId: CutsceneTargetId;
+  characterId?: CharacterId;
   audio: HorrorAudioEngine;
   onComplete: () => void;
   onSkip: () => void;
@@ -39,6 +42,7 @@ const LEVEL_TO_EDUCATION_ID: Record<number, string> = {
 
 export const LevelCutsceneViewer: React.FC<Props> = ({
   targetId,
+  characterId = 'reaper',
   audio,
   onComplete,
   onSkip,
@@ -56,13 +60,15 @@ export const LevelCutsceneViewer: React.FC<Props> = ({
   onDiscoverRef.current = onDiscoverEducation;
 
   const def = LEVEL_CUTSCENE_DEFS[targetId] || LEVEL_CUTSCENE_DEFS.level_01;
+  const isPzCutscene = String(targetId).startsWith('pz_');
   const eduId = LEVEL_TO_EDUCATION_ID[def.levelNumber] || 'edu_meteor';
-  const eduEntry = EDUCATIONAL_BY_ID[eduId];
+  const eduEntry = isPzCutscene ? undefined : EDUCATIONAL_BY_ID[eduId];
 
   const [audioUnlocked, setAudioUnlocked] = useState(() => audio.isUnlocked());
   const [skipVotes, setSkipVotes] = useState(0);
   const [hasVoted, setHasVoted] = useState(false);
   const [showBriefing, setShowBriefing] = useState(false);
+  const [dockCollapsed, setDockCollapsed] = useState(false);
   const [narrating, setNarrating] = useState(false);
 
   const [viewerState, setViewerState] = useState<CutsceneViewerState>({
@@ -126,12 +132,14 @@ export const LevelCutsceneViewer: React.FC<Props> = ({
   };
 
   useEffect(() => {
+    if (targetId === 'body_infected') return;
     if (eduEntry) {
       onDiscoverRef.current?.(eduEntry.id);
     }
-  }, [eduEntry]);
+  }, [eduEntry, targetId]);
 
   useEffect(() => {
+    if (targetId === 'body_infected') return;
     const el = mountRef.current;
     if (!el) return;
 
@@ -178,18 +186,31 @@ export const LevelCutsceneViewer: React.FC<Props> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetId, audio]);
 
+  if (targetId === 'body_infected') {
+    return (
+      <BodyInfectedCutscene
+        characterId={characterId}
+        audio={audio}
+        subtitleSize={subtitleSize}
+        onComplete={onComplete}
+        onSkip={onSkip}
+      />
+    );
+  }
+
   return (
-    <div className="fixed inset-0 z-50 bg-black overflow-hidden select-none flex flex-col justify-between">
+    <div className="fixed inset-0 z-50 bg-black overflow-hidden select-none">
       {/* 3D WebGL Canvas Mount */}
       <div ref={mountRef} className="absolute inset-0 w-full h-full" />
 
-      {/* Screen Glitch Distortion Filter */}
+      {/* Screen Glitch Distortion Filter (static scanline shimmer, zero pulse slop) */}
       {viewerState.glitchIntensity > 0 && (
         <div
-          className="absolute inset-0 pointer-events-none mix-blend-color-dodge animate-pulse"
+          className="absolute inset-0 pointer-events-none mix-blend-color-dodge"
           style={{
+            opacity: Math.min(0.85, viewerState.glitchIntensity),
             background:
-              'repeating-linear-gradient(0deg, rgba(6,182,212,0.15) 0px, transparent 2px, transparent 4px)',
+              'repeating-linear-gradient(0deg, rgba(6,182,212,0.16) 0px, transparent 2px, transparent 4px)',
           }}
         />
       )}
@@ -202,62 +223,9 @@ export const LevelCutsceneViewer: React.FC<Props> = ({
         />
       )}
 
-      {/* Cinematic Letterbox Bar: Top */}
-      <div className="relative z-20 w-full h-14 sm:h-16 bg-black/95 flex items-center justify-between px-4 sm:px-10 border-b border-zinc-900/60 gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="text-[10px] sm:text-xs font-mono-tech tracking-[0.22em] text-zinc-400 truncate">
-            {def.chapterTag.replace(/\s*\/\/\s*/g, ' · ')}
-          </span>
-        </div>
-
-        <div className="flex items-center gap-2.5 sm:gap-3.5 shrink-0">
-          {eduEntry && (
-            <button
-              onClick={() => setShowBriefing((v) => !v)}
-              className={`flex items-center gap-1.5 px-2.5 py-1.5 border text-[10px] sm:text-[11px] font-mono-tech transition-colors cursor-pointer ${
-                showBriefing
-                  ? 'border-sky-500 bg-sky-950/60 text-sky-200'
-                  : 'border-zinc-700 bg-zinc-900/80 text-zinc-200 hover:border-sky-500/70'
-              }`}
-            >
-              <BookOpen className="w-3.5 h-3.5 text-sky-400" />
-              <span>{showBriefing ? 'HIDE BRIEFING' : `SCIENCE: ${eduEntry.subjectName.toUpperCase()}`}</span>
-            </button>
-          )}
-
-          {isMultiplayer && (
-            <div className="flex items-center gap-1.5 px-2.5 py-1 bg-zinc-900/80 border border-zinc-800 text-[10px] font-mono-tech text-zinc-400">
-              <Users className="w-3 h-3 text-sky-400" />
-              <span>
-                SKIP VOTES: {skipVotes}/{partySize}
-              </span>
-            </div>
-          )}
-
-          <button
-            onClick={() => {
-              audio.unlock();
-              setAudioUnlocked(audio.isUnlocked());
-            }}
-            className="text-zinc-500 hover:text-zinc-300 transition-colors p-1 cursor-pointer"
-            title={audioUnlocked ? 'Audio Active' : 'Click to Enable Audio'}
-          >
-            {audioUnlocked ? <Volume2 className="w-4 h-4 text-zinc-300" /> : <VolumeX className="w-4 h-4 text-red-500" />}
-          </button>
-
-          <button
-            onClick={triggerVoteSkip}
-            className="flex items-center gap-1.5 px-3 py-1.5 border border-zinc-700/80 hover:border-zinc-500 bg-zinc-950/70 hover:bg-zinc-900 text-[11px] font-mono-tech text-zinc-200 transition-colors cursor-pointer"
-          >
-            <span>{hasVoted ? 'VOTED TO SKIP' : 'SKIP SCENE'}</span>
-            <SkipForward className="w-3.5 h-3.5 text-zinc-400" />
-          </button>
-        </div>
-      </div>
-
       {/* Toggleable Chapter Scientific Briefing Overlay */}
       {showBriefing && eduEntry && (
-        <div className="absolute top-16 right-4 sm:right-8 z-30 w-[min(92vw,420px)] bg-[#070a10]/95 border border-sky-800/75 p-4 space-y-3 shadow-2xl">
+        <div className="absolute top-4 sm:top-6 right-4 sm:right-8 z-30 w-[min(92vw,420px)] bg-[#070a10]/95 border border-sky-800/75 p-4 space-y-3 shadow-2xl">
           <div className="flex items-center justify-between gap-2 border-b border-zinc-800 pb-2">
             <div>
               <div className="flex items-center gap-1.5 text-[10px] font-mono-tech tracking-widest text-sky-300">
@@ -301,7 +269,7 @@ export const LevelCutsceneViewer: React.FC<Props> = ({
       )}
 
       {/* Center Cinematic Stage Overlays */}
-      <div className="relative z-20 flex-1 flex flex-col items-center justify-center p-6 text-center pointer-events-none">
+      <div className="absolute inset-0 z-20 flex flex-col items-center justify-center p-6 pb-28 text-center pointer-events-none">
         {viewerState.titleCard && (
           <div className="space-y-2 animate-fade-in max-w-2xl">
             <p className="text-[11px] sm:text-xs font-mono-tech tracking-[0.3em] text-red-500 uppercase">
@@ -314,7 +282,7 @@ export const LevelCutsceneViewer: React.FC<Props> = ({
         )}
 
         {viewerState.statement && (
-          <div className="my-auto max-w-3xl space-y-3 px-4 py-6 bg-black/60 border-y border-red-900/60 shadow-2xl animate-fade-in">
+          <div className="my-auto max-w-3xl space-y-3 px-4 py-6 bg-black/75 border-y border-red-900/60 shadow-2xl animate-fade-in">
             <div className="font-display text-xl sm:text-3xl md:text-4xl font-extrabold tracking-[0.22em] text-zinc-100 leading-snug drop-shadow-[0_0_24px_rgba(239,68,68,0.65)]">
               {viewerState.statement}
             </div>
@@ -330,43 +298,38 @@ export const LevelCutsceneViewer: React.FC<Props> = ({
         )}
       </div>
 
-      {/* Cinematic Subtitles & Comms Banner: Bottom */}
-      <div className="relative z-20 w-full bg-black/90 border-t border-zinc-900/80 px-6 sm:px-12 py-4 flex flex-col items-center gap-3">
-        {viewerState.activeDialogue && (
-          <div className="w-full max-w-2xl bg-zinc-950/80 border border-zinc-800 p-3.5 flex items-start gap-3 text-left shadow-lg">
-            <div className="p-1.5 bg-red-950/60 border border-red-800/60 text-red-400 mt-0.5">
-              <Radio className="w-4 h-4" />
-            </div>
-            <div className="space-y-1 flex-1">
-              <div className="text-[10px] sm:text-xs font-mono-tech font-bold tracking-widest text-red-400">
-                [{viewerState.activeDialogue.speaker}]
-              </div>
-              <p
-                className={`${
-                  subtitleSize === 'large'
-                    ? 'text-sm sm:text-base'
-                    : subtitleSize === 'small'
-                      ? 'text-[11px] sm:text-xs'
-                      : 'text-xs sm:text-sm'
-                } text-zinc-200 font-mono-tech leading-relaxed`}
-              >
-                "{viewerState.activeDialogue.text}"
-              </p>
-            </div>
-          </div>
-        )}
-
-        <div className="w-full max-w-2xl flex items-center justify-between text-[9px] sm:text-[10px] font-mono-tech text-zinc-500 pt-1 tabular-nums">
-          <span>{viewerState.elapsed.toFixed(1)}s</span>
-          <div className="flex-1 mx-3 h-0.5 bg-zinc-800 overflow-hidden">
-            <div
-              className="h-full bg-red-600 transition-all duration-100"
-              style={{ width: `${viewerState.progressPct}%` }}
-            />
-          </div>
-          <span>{viewerState.totalDuration.toFixed(1)}s</span>
-        </div>
-      </div>
+      {/* Unified Collapsible Cinema HUD Dock */}
+      <CinemaHudDock
+        chapterTag={def.chapterTag.replace(/\s*\/\/\s*/g, ' · ')}
+        progressPct={viewerState.progressPct}
+        elapsedSec={viewerState.elapsed}
+        totalSec={viewerState.totalDuration}
+        accentColor="#dc2626"
+        collapsed={dockCollapsed}
+        onToggleCollapsed={() => setDockCollapsed((v) => !v)}
+        audioUnlocked={audioUnlocked}
+        onUnlockAudio={() => {
+          audio.unlock();
+          setAudioUnlocked(audio.isUnlocked());
+        }}
+        onSkip={triggerVoteSkip}
+        skipLabel="SKIP SCENE [SPACE / ESC]"
+        dialogue={viewerState.activeDialogue}
+        subtitleSize={subtitleSize}
+        briefingLabel={
+          eduEntry
+            ? showBriefing
+              ? 'HIDE BRIEFING'
+              : `SCIENCE: ${eduEntry.subjectName.toUpperCase()}`
+            : undefined
+        }
+        briefingOpen={showBriefing}
+        onToggleBriefing={eduEntry ? () => setShowBriefing((v) => !v) : undefined}
+        isMultiplayer={isMultiplayer}
+        skipVotes={skipVotes}
+        partySize={partySize}
+        hasVotedSkip={hasVoted}
+      />
     </div>
   );
 };
